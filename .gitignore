@@ -1,0 +1,12 @@
+node_modules/
+logs/
+simulator/.venv/
+__pycache__/
+*.zip
+*.tar.gz
+*.bak
+*:Zone.Identifier
+edge/photos/
+edge/debug/
+edge/*.jpg
+edge/*.png

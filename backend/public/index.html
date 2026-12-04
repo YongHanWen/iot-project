@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Meter Inspection Dashboard</title>
+<script src="https://cdn.tailwindcss.com/3.4.16"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="/socket.io/socket.io.js"></script>
+<style>
+  @font-face {
+    font-family: "DSEG7";
+    src: url("https://cdn.jsdelivr.net/npm/dseg@0.46.0/fonts/DSEG7-Classic/DSEG7Classic-Bold.woff2") format("woff2");
+  }
+  :root {
+    --bg: #f4f4f2; --surface: #fcfcfb; --border: #e2e1dc;
+    --text: #0b0b0b; --text-2: #52514e; --muted: #8a8984; --grid: #ecebe7;
+    --series: #2a78d6; --lcd-bg: #c9d3b4; --lcd-on: #1d2614; --lcd-off: rgba(29,38,20,.08);
+    --good: #0ca30c; --warning: #fab219; --serious: #ec835a; --critical: #d03b3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #111110; --surface: #1a1a19; --border: #2c2c2a;
+      --text: #f0efec; --text-2: #c3c2b7; --muted: #8f8e88; --grid: #262624;
+      --series: #3987e5; --lcd-bg: #0c140c; --lcd-on: #7dff8a; --lcd-off: rgba(125,255,138,.07);
+    }
+  }
+  body { background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, sans-serif; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+  .t2 { color: var(--text-2); } .tm { color: var(--muted); }
+  .lcd { background: var(--lcd-bg); border-radius: 8px; position: relative; font-family: "DSEG7", ui-monospace, monospace; }
+  .lcd .ghost { color: var(--lcd-off); position: absolute; inset: 0; padding: inherit; }
+  .lcd .val { color: var(--lcd-on); position: relative; }
+  .bar-track { background: var(--grid); border-radius: 999px; overflow: hidden; height: 12px; }
+  .bar-fill { height: 100%; border-radius: 999px; transition: width .4s, background .4s; }
+  .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); }
+  table td, table th { padding: 6px 10px; white-space: nowrap; }
+  tbody tr { border-top: 1px solid var(--border); }
+  input { background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 4px 8px; }
+  .chart-box { position: relative; height: 220px; }
+  .env-num { font-variant-numeric: tabular-nums; }
+  .flag-dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; margin-right: 6px; vertical-align: middle; }
+</style>
+</head>
+<body class="min-h-screen">
+<div class="max-w-6xl mx-auto px-4 py-6 space-y-4">
+
+  <header class="flex flex-wrap items-center justify-between gap-2">
+    <div>
+      <h1 class="text-xl font-semibold">Digital Meter Reading &amp; Remote Inspection</h1>
+      <p class="text-sm t2">CommE5047 · edge vision OCR of 7-segment displays</p>
+    </div>
+    <div class="flex items-center gap-2 text-sm">
+      <span id="edge" class="pill">edge: unknown</span>
+      <span id="conn" class="pill">dashboard: connecting…</span>
+    </div>
+  </header>
+
+  <div id="banner" class="hidden rounded-xl px-4 py-3 font-medium flex items-center gap-3" role="alert"></div>
+  <div id="envBanner" class="hidden rounded-xl px-4 py-3 font-medium flex items-center gap-3" role="alert"></div>
+
+  <section class="grid gap-4 md:grid-cols-3">
+    <div class="card p-4 md:col-span-2">
+      <div class="flex items-baseline justify-between">
+        <h2 class="text-sm t2">MTR-01 register (last valid OCR read)</h2>
+        <span id="meta" class="text-xs tm"></span>
+      </div>
+      <div class="lcd mt-3 px-5 py-4 text-4xl sm:text-6xl tracking-wider select-none">
+        <span class="ghost px-5 py-4">88888.8</span><span class="val" id="lcd">-----.-</span>
+        <span class="text-base align-top ml-2 val" style="font-family:inherit">kWh</span>
+      </div>
+      <div class="grid grid-cols-3 gap-3 mt-4 text-sm">
+        <div><div class="tm text-xs">Δ last reading</div><div id="delta" class="text-lg font-semibold">–</div></div>
+        <div><div class="tm text-xs">Est. power</div><div id="power" class="text-lg font-semibold">–</div></div>
+        <div><div class="tm text-xs">OCR confidence</div><div id="conf" class="text-lg font-semibold">–</div></div>
+      </div>
+    </div>
+
+    <div class="card p-4">
+      <h2 class="text-sm t2">Budget (<span id="period">daily</span>)</h2>
+      <div class="mt-2 text-3xl font-semibold"><span id="used">0.000</span><span class="text-base t2"> / <span id="limit">–</span> kWh</span></div>
+      <div class="bar-track mt-3"><div id="fill" class="bar-fill" style="width:0"></div></div>
+      <div class="flex justify-between mt-2 text-sm">
+        <span id="state" class="font-medium">–</span><span id="pct" class="t2">0%</span>
+      </div>
+      <div id="overage" class="text-sm mt-1 t2"></div>
+      <form id="budgetForm" class="mt-4 flex flex-wrap items-end gap-2 text-sm">
+        <label class="flex flex-col"><span class="tm text-xs">Limit kWh</span><input id="inLimit" type="number" step="0.1" min="0.1" class="w-24"></label>
+        <label class="flex flex-col"><span class="tm text-xs">Warn at %</span><input id="inWarn" type="number" min="1" max="100" class="w-20"></label>
+        <button class="px-3 py-1.5 rounded-md text-white" style="background:var(--series)">Save</button>
+      </form>
+    </div>
+  </section>
+
+  <section class="grid gap-4 md:grid-cols-2">
+    <div class="card p-4"><h2 class="text-sm t2 mb-2">Cumulative register (kWh)</h2><div class="chart-box"><canvas id="cKwh"></canvas></div></div>
+    <div class="card p-4"><h2 class="text-sm t2 mb-2">Energy per reading (Δ kWh)</h2><div class="chart-box"><canvas id="cDelta"></canvas></div></div>
+    <div class="card p-4 md:col-span-2"><h2 class="text-sm t2 mb-2">Estimated load (W)</h2><div class="chart-box"><canvas id="cPower"></canvas></div></div>
+  </section>
+
+
+  <section class="grid gap-4 md:grid-cols-3">
+    <div class="card p-4">
+      <div class="flex items-baseline justify-between">
+        <h2 class="text-sm t2">Environment at the meter · AM2302</h2>
+        <span id="envMeta" class="text-xs tm">no data yet</span>
+      </div>
+      <div class="grid grid-cols-3 gap-2 mt-3">
+        <div><div class="tm text-xs">Temperature</div><div class="text-2xl font-semibold env-num"><span id="envT">–</span><span class="text-sm t2"> °C</span></div></div>
+        <div><div class="tm text-xs">Humidity</div><div class="text-2xl font-semibold env-num"><span id="envH">–</span><span class="text-sm t2"> %RH</span></div></div>
+        <div><div class="tm text-xs">Dew point</div><div class="text-2xl font-semibold env-num"><span id="envD">–</span><span class="text-sm t2"> °C</span></div></div>
+      </div>
+      <div id="envState" class="mt-3 text-sm font-medium">–</div>
+      <ul id="envFlags" class="mt-1 text-sm space-y-1"></ul>
+      <details class="mt-3 text-sm">
+        <summary class="tm text-xs cursor-pointer select-none">Thresholds</summary>
+        <form id="envForm" class="mt-2 grid grid-cols-2 gap-2">
+          <label class="flex flex-col"><span class="tm text-xs">Temp warning °C</span><input name="temp_warn_c" type="number" step="0.5"></label>
+          <label class="flex flex-col"><span class="tm text-xs">Temp alarm °C</span><input name="temp_alarm_c" type="number" step="0.5"></label>
+          <label class="flex flex-col"><span class="tm text-xs">Humidity warning %</span><input name="rh_warn" type="number" step="1"></label>
+          <label class="flex flex-col"><span class="tm text-xs">Humidity alarm %</span><input name="rh_alarm" type="number" step="1"></label>
+          <label class="flex flex-col"><span class="tm text-xs">Dew-point margin °C</span><input name="dew_margin_c" type="number" step="0.5"></label>
+          <label class="flex flex-col"><span class="tm text-xs">Rapid rise °C / min</span>
+            <span class="flex gap-1"><input name="rise_c" type="number" step="0.5" class="w-1/2"><input name="rise_window_min" type="number" step="1" class="w-1/2"></span></label>
+          <div class="col-span-2 flex items-center gap-2">
+            <button class="px-3 py-1.5 rounded-md text-white" style="background:var(--series)">Save</button>
+            <span id="envFormMsg" class="text-xs tm"></span>
+          </div>
+        </form>
+      </details>
+    </div>
+    <div class="card p-4 md:col-span-2"><h2 class="text-sm t2 mb-2">Temperature and dew point (°C)</h2><div class="chart-box"><canvas id="cTemp"></canvas></div></div>
+    <div class="card p-4">
+      <h2 class="text-sm t2">Environment events</h2>
+      <ul id="envEvents" class="mt-2 text-sm space-y-2"><li class="tm">No events yet</li></ul>
+    </div>
+    <div class="card p-4 md:col-span-2"><h2 class="text-sm t2 mb-2">Relative humidity (%RH)</h2><div class="chart-box"><canvas id="cRh"></canvas></div></div>
+  </section>
+
+  <section class="card p-4">
+    <div class="flex justify-between items-baseline">
+      <h2 class="text-sm t2">Recent readings</h2>
+      <span class="text-xs tm"><span id="nValid">0</span> valid · <span id="nRej">0</span> rejected by validation</span>
+    </div>
+    <div class="overflow-x-auto mt-2">
+      <table class="text-sm w-full">
+        <thead class="tm text-xs text-left"><tr><th>Time</th><th>OCR text</th><th class="text-right">Δ kWh</th><th class="text-right">Power W</th><th class="text-right">Conf.</th><th>Status</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<script>
+const MAX_POINTS = 120;
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const STATUS = {
+  ok:       { c: '--good',     icon: '✓', label: 'Within budget' },
+  warning:  { c: '--warning',  icon: '⚠', label: 'Approaching budget' },
+  exceeded: { c: '--critical', icon: '⛔', label: 'Budget exceeded' },
+};
+const fmtTime = (t) => new Date(t).toLocaleTimeString();
+const $ = (id) => document.getElementById(id);
+
+Chart.defaults.font.family = 'ui-sans-serif, system-ui, sans-serif';
+Chart.defaults.color = css('--text-2');
+function mkChart(id, type, opts = {}) {
+  const series = css('--series');
+  return new Chart($(id), {
+    type,
+    data: { labels: [], datasets: [{
+      data: [], borderColor: series, backgroundColor: type === 'bar' ? series : series + '22',
+      borderWidth: 2, pointRadius: 0, pointHoverRadius: 5, tension: .25, fill: type !== 'bar' && opts.fill,
+      borderRadius: type === 'bar' ? { topLeft: 4, topRight: 4 } : 0, borderSkipped: 'bottom', maxBarThickness: 14,
+    }]},
+    options: {
+      animation: false, maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => ` ${c.formattedValue} ${opts.unit}` } } },
+      scales: {
+        x: { grid: { display: false }, ticks: { maxTicksLimit: 6, color: css('--muted') } },
+        y: { grid: { color: css('--grid') }, border: { display: false }, ticks: { color: css('--muted') }, beginAtZero: opts.zero },
+      },
+    },
+  });
+}
+const charts = {
+  kwh:   mkChart('cKwh', 'line', { unit: 'kWh', fill: true }),
+  delta: mkChart('cDelta', 'bar', { unit: 'kWh', zero: true }),
+  power: mkChart('cPower', 'line', { unit: 'W', zero: true }),
+};
+
+let nValid = 0, nRej = 0;
+function push(chart, label, v) {
+  chart.data.labels.push(label); chart.data.datasets[0].data.push(v);
+  if (chart.data.labels.length > MAX_POINTS) { chart.data.labels.shift(); chart.data.datasets[0].data.shift(); }
+}
+
+function addReading(r, redraw = true) {
+  r.is_valid ? nValid++ : nRej++;
+  $('nValid').textContent = nValid; $('nRej').textContent = nRej;
+  const tr = document.createElement('tr');
+  const st = r.is_valid
+    ? `<span style="color:var(--good)">✓</span> valid`
+    : `<span style="color:var(--critical)">✕</span> <span class="t2">${r.reject_reason}</span>`;
+  tr.innerHTML = `<td class="tm">${fmtTime(r.ts)}</td><td class="font-mono">${r.raw_text ?? '–'}</td>
+    <td class="text-right">${r.delta_kwh ?? '–'}</td><td class="text-right">${r.power_w ?? '–'}</td>
+    <td class="text-right">${r.confidence?.toFixed(2) ?? '–'}</td><td>${st}</td>`;
+  $('rows').prepend(tr);
+  while ($('rows').children.length > 25) $('rows').lastChild.remove();
+
+  if (!r.is_valid) return;
+  const t = fmtTime(r.ts);
+  push(charts.kwh, t, r.kwh);
+  if (r.delta_kwh !== null) push(charts.delta, t, r.delta_kwh);
+  if (r.power_w !== null) push(charts.power, t, r.power_w);
+  if (redraw) Object.values(charts).forEach((c) => c.update('none'));
+
+  $('lcd').textContent = r.kwh.toFixed(1).padStart(7, '0');
+  $('delta').textContent = r.delta_kwh !== null ? `+${r.delta_kwh.toFixed(3)} kWh` : '–';
+  $('power').textContent = r.power_w !== null ? `${Math.round(r.power_w).toLocaleString()} W` : '–';
+  $('conf').textContent = `${(r.confidence * 100).toFixed(1)}%`;
+  $('meta').textContent = `updated ${t}`;
+}
+
+function setBudget(b) {
+  if (!b) return;
+  const s = STATUS[b.state];
+  $('period').textContent = b.period;
+  $('used').textContent = b.used_kwh.toFixed(3);
+  $('limit').textContent = b.limit_kwh;
+  $('pct').textContent = `${b.pct}%`;
+  $('fill').style.width = Math.min(100, b.pct) + '%';
+  $('fill').style.background = css(s.c);
+  $('state').innerHTML = `<span style="color:var(${s.c})">${s.icon}</span> ${s.label}`;
+  $('overage').textContent = b.overage_kwh > 0 ? `Over by ${b.overage_kwh.toFixed(3)} kWh` : `${(b.limit_kwh - b.used_kwh).toFixed(3)} kWh remaining · warn at ${b.warn_pct}%`;
+  if (document.activeElement.tagName !== 'INPUT') { $('inLimit').value = b.limit_kwh; $('inWarn').value = b.warn_pct; }
+
+  const banner = $('banner');
+  if (b.state === 'ok') { banner.classList.add('hidden'); return; }
+  banner.classList.remove('hidden');
+  banner.style.background = css(s.c);
+  banner.style.color = '#0b0b0b';
+  banner.innerHTML = `<span class="text-xl">${s.icon}</span><span><b>${s.label}:</b> MTR-01 has used
+    ${b.used_kwh.toFixed(2)} of ${b.limit_kwh} kWh (${b.pct}%) this ${b.period === 'daily' ? 'day' : 'month'}${b.overage_kwh > 0 ? ` — overage ${b.overage_kwh.toFixed(2)} kWh` : ''}.</span>`;
+}
+
+async function loadInitial() {
+  const [hist, budget] = await Promise.all([
+    fetch('/api/readings/MTR-01?limit=' + MAX_POINTS).then((r) => r.json()),
+    fetch('/api/budget/MTR-01').then((r) => r.json()),
+  ]);
+  hist.forEach((r) => addReading(r, false));
+  Object.values(charts).forEach((c) => c.update('none'));
+  setBudget(budget);
+}
+
+const socket = io();
+const setConn = (ok) => { $('conn').textContent = ok ? 'dashboard: live' : 'dashboard: disconnected'; $('conn').style.borderColor = css(ok ? '--good' : '--critical'); };
+socket.on('connect', () => setConn(true));
+socket.on('disconnect', () => setConn(false));
+socket.on('reading', ({ reading, budget }) => { if (reading.meter_id === 'MTR-01') { addReading(reading); setBudget(budget); } });
+socket.on('budget', ({ budget }) => setBudget(budget));
+socket.on('edge_status', ({ status }) => {
+  $('edge').textContent = `edge: ${status}`;
+  $('edge').style.borderColor = css(status === 'online' ? '--good' : '--critical');
+});
+
+$('budgetForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const res = await fetch('/api/budget/MTR-01', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ limit_kwh: +$('inLimit').value, warn_pct: +$('inWarn').value, period: 'daily' }),
+  });
+  if (res.ok) { document.activeElement.blur(); setBudget(await res.json()); }
+});
+
+loadInitial();
+
+// ---------- environment (temperature / humidity) ----------
+const ENV_LEVEL = {
+  warning: { c: '--warning',  icon: '⚠', label: 'warning' },
+  alarm:   { c: '--critical', icon: '⛔', label: 'alarm' },
+};
+function mkEnvChart(id, sets, unit) {
+  return new Chart($(id), {
+    type: 'line',
+    data: { labels: [], datasets: sets.map((d) => ({
+      label: d.label, data: [], borderColor: d.color, backgroundColor: d.color + '22', borderDash: d.dash || [],
+      borderWidth: 2, pointRadius: 0, pointHoverRadius: 5, tension: .25, fill: !!d.fill,
+    })) },
+    options: {
+      animation: false, maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: {
+        legend: { display: sets.length > 1, position: 'top', align: 'end', labels: { boxWidth: 12, boxHeight: 2, color: css('--text-2') } },
+        tooltip: { callbacks: { label: (c) => ` ${c.dataset.label}: ${c.formattedValue} ${unit}` } },
+      },
+      scales: {
+        x: { grid: { display: false }, ticks: { maxTicksLimit: 6, color: css('--muted') } },
+        y: { grid: { color: css('--grid') }, border: { display: false }, ticks: { color: css('--muted') } },
+      },
+    },
+  });
+}
+const envCharts = {
+  temp: mkEnvChart('cTemp', [
+    { label: 'Temperature', color: css('--series') },
+    { label: 'Dew point', color: css('--muted'), dash: [5, 4] },
+  ], '°C'),
+  rh: mkEnvChart('cRh', [{ label: 'Humidity', color: css('--series'), fill: true }], '%RH'),
+};
+function pushEnv(chart, label, values) {
+  chart.data.labels.push(label);
+  values.forEach((v, i) => chart.data.datasets[i].data.push(v));
+  if (chart.data.labels.length > MAX_POINTS) { chart.data.labels.shift(); chart.data.datasets.forEach((d) => d.data.shift()); }
+}
+function addEnv(r, redraw = true) {
+  const t = fmtTime(r.ts);
+  pushEnv(envCharts.temp, t, [r.temp_c, r.dew_point_c]);
+  pushEnv(envCharts.rh, t, [r.rh]);
+  if (redraw) Object.values(envCharts).forEach((c) => c.update('none'));
+  $('envT').textContent = r.temp_c.toFixed(1);
+  $('envH').textContent = r.rh.toFixed(1);
+  $('envD').textContent = r.dew_point_c?.toFixed(1) ?? '–';
+  $('envMeta').textContent = `updated ${t}`;
+}
+let envFlagSig = null;
+function setEnvFlags(flags) {
+  const worst = flags.some((f) => f.level === 'alarm') ? 'alarm' : flags.length ? 'warning' : null;
+  if (!worst) {
+    $('envState').innerHTML = `<span style="color:var(--good)">✓</span> Normal conditions`;
+  } else {
+    const L = ENV_LEVEL[worst];
+    $('envState').innerHTML = `<span style="color:var(${L.c})">${L.icon}</span> ${flags.length} active flag${flags.length > 1 ? 's' : ''}`;
+  }
+  $('envFlags').innerHTML = flags.map((f) => `<li><span class="flag-dot" style="background:var(${ENV_LEVEL[f.level].c})"></span>
+    <b>${f.icon} ${f.title}</b> <span class="t2">· ${f.message}</span></li>`).join('');
+
+  const banner = $('envBanner');
+  if (!worst) banner.classList.add('hidden');
+  else {
+    const L = ENV_LEVEL[worst];
+    banner.classList.remove('hidden');
+    banner.style.background = css(L.c);
+    banner.style.color = '#0b0b0b';
+    banner.innerHTML = `<span class="text-xl">${L.icon}</span><span><b>Environment ${L.label}:</b> ` +
+      flags.map((f) => `${f.title}: ${f.message}`).join(' · ') + '</span>';
+  }
+  const sig = flags.map((f) => f.flag + f.level).join();
+  if (sig !== envFlagSig) { envFlagSig = sig; loadEnvEvents(); }
+}
+function setEnvLimits(L) {
+  if (!L || $('envForm').contains(document.activeElement)) return;
+  for (const el of $('envForm').elements) if (el.name && L[el.name] !== undefined) el.value = L[el.name];
+}
+async function loadEnvEvents() {
+  const ev = await fetch('/api/env-events/MTR-01?limit=8').then((r) => r.json());
+  $('envEvents').innerHTML = ev.length ? ev.map((e) => `<li>
+      <div><span class="flag-dot" style="background:var(${ENV_LEVEL[e.level].c})"></span><b>${e.icon} ${e.title}</b>
+        <span class="text-xs tm">${e.level}</span></div>
+      <div class="text-xs t2 ml-4">${fmtTime(e.raised_at)} → ${e.cleared_at ? fmtTime(e.cleared_at) : '<b>still active</b>'} · ${e.message}</div>
+    </li>`).join('') : '<li class="tm">No events yet</li>';
+}
+async function loadEnv() {
+  const d = await fetch('/api/env/MTR-01?limit=' + MAX_POINTS).then((r) => r.json());
+  d.readings.forEach((r) => addEnv(r, false));
+  Object.values(envCharts).forEach((c) => c.update('none'));
+  setEnvFlags(d.flags);
+  setEnvLimits(d.limits);
+}
+$('envForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const body = {};
+  for (const el of e.target.elements) if (el.name) body[el.name] = +el.value;
+  const res = await fetch('/api/env-limits/MTR-01', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const out = await res.json();
+  $('envFormMsg').textContent = res.ok ? 'Saved: applies from the next reading' : out.error;
+  $('envFormMsg').style.color = res.ok ? '' : css('--critical');
+  if (res.ok) document.activeElement.blur();
+});
+socket.on('env', ({ reading, flags }) => { if (reading.meter_id === 'MTR-01') { addEnv(reading); setEnvFlags(flags); } });
+socket.on('env_flags', ({ meter_id, flags }) => { if (meter_id === 'MTR-01') setEnvFlags(flags); });
+socket.on('env_limits', ({ meter_id, limits }) => { if (meter_id === 'MTR-01') setEnvLimits(limits); });
+loadEnv();
+</script>
+</body>
+</html>

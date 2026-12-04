@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fake Digital Meter · 7-segment kWh display emulator</title>
+<style>
+  /* Self-contained: no internet, no fonts, no libraries. Digits are drawn as real 7-segment shapes. */
+  :root {
+    --page: #161616;
+    --panel: #222;
+    --text: #e8e8e6;
+    --muted: #9a9a96;
+    --accent: #3b82f6;
+  }
+  /* Display themes */
+  body.lcd { --face: #b9c5a2; --lit: #17200f; --ghost: rgba(23, 32, 15, 0.08); --bezel: #3a3d35; --unit: #2c3622; --glow: none; }
+  body.led { --face: #0b0b0b; --lit: #ff3322; --ghost: rgba(255, 51, 34, 0.07); --bezel: #2a2a2a; --unit: #ff3322; --glow: drop-shadow(0 0 6px rgba(255, 60, 40, 0.75)); }
+  body.noghost { --ghost: transparent; }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: var(--page); color: var(--text);
+    font-family: "Segoe UI", Roboto, Arial, sans-serif;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 28px; padding: 24px; min-height: 100vh;
+  }
+
+  /* The meter */
+  .meter {
+    background: #2b2b2b; border-radius: 18px; padding: 22px 26px 18px;
+    box-shadow: 0 6px 30px rgba(0,0,0,.5); width: min(94vw, 1100px);
+  }
+  .meter-top { display: flex; justify-content: space-between; color: var(--muted); font-size: 14px; letter-spacing: 1px; margin-bottom: 12px; }
+  .face {
+    background: var(--face); border: 10px solid var(--bezel); border-radius: 10px;
+    padding: 4% 4% 4% 4%; display: flex; align-items: flex-end; gap: 2%;
+  }
+  .digits { display: flex; flex: 1; gap: 1.5%; filter: var(--glow); }
+  .digit { flex: 1; display: block; }
+  .digit polygon, .digit circle { transition: none; }
+  .unit { font-weight: 700; color: var(--unit); font-size: clamp(14px, 2.6vw, 30px); padding-bottom: 2%; filter: var(--glow); }
+  .meter-bottom { display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; margin-top: 10px; }
+
+  /* Controls */
+  .controls {
+    background: var(--panel); border-radius: 14px; padding: 18px 20px; width: min(94vw, 1100px);
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px 22px; font-size: 14px;
+  }
+  .controls.hidden { display: none; }
+  .ctl label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 6px; text-transform: uppercase; letter-spacing: .6px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input[type=number], select {
+    background: #111; color: var(--text); border: 1px solid #444; border-radius: 6px; padding: 6px 8px; font-size: 14px; width: 120px;
+  }
+  input[type=range] { flex: 1; min-width: 120px; accent-color: var(--accent); }
+  button {
+    background: #333; color: var(--text); border: 1px solid #4a4a4a; border-radius: 7px;
+    padding: 7px 12px; font-size: 13.5px; cursor: pointer;
+  }
+  button:hover { background: #3d3d3d; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.warn { border-color: #c2410c; }
+  .val { font-variant-numeric: tabular-nums; min-width: 70px; display: inline-block; }
+  .note { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; line-height: 1.6; border-top: 1px solid #333; padding-top: 12px; }
+  .note b { color: var(--text); }
+  kbd { background: #111; border: 1px solid #444; border-radius: 4px; padding: 0 5px; font-size: 12px; }
+  .hint { position: fixed; bottom: 10px; right: 14px; color: #555; font-size: 12px; }
+</style>
+</head>
+<body class="lcd">
+
+  <div class="meter" id="meter">
+    <div class="meter-top"><span>DIGITAL ENERGY METER</span><span>MTR-01</span></div>
+    <div class="face">
+      <div class="digits" id="digits"></div>
+      <div class="unit">kWh</div>
+    </div>
+    <div class="meter-bottom"><span id="loadLabel">Load: 1,200 W</span><span id="stateLabel">Running · ×60</span></div>
+  </div>
+
+  <div class="controls" id="controls">
+    <div class="ctl">
+      <label>Meter value (kWh)</label>
+      <div class="row">
+        <input type="number" id="startVal" step="0.1" min="0" max="99999.9">
+        <button id="setVal">Set</button>
+      </div>
+    </div>
+
+    <div class="ctl">
+      <label>Load: <span class="val" id="loadVal">1200 W</span></label>
+      <div class="row"><input type="range" id="load" min="0" max="3000" step="50" value="1200"></div>
+    </div>
+
+    <div class="ctl">
+      <label>Speed (time scale)</label>
+      <div class="row">
+        <select id="speed">
+          <option value="1">×1 real time</option>
+          <option value="10">×10</option>
+          <option value="60" selected>×60 (1 s = 1 min)</option>
+          <option value="600">×600 (1 s = 10 min)</option>
+        </select>
+        <button id="pause">Pause</button>
+      </div>
+    </div>
+
+    <div class="ctl">
+      <label>Demo events</label>
+      <div class="row">
+        <button id="spike" class="primary">Power spike (+1800 W, 30 s)</button>
+        <button id="glitch">Glitch digit</button>
+      </div>
+    </div>
+
+    <div class="ctl">
+      <label>Display</label>
+      <div class="row">
+        <button id="theme">Switch to LED</button>
+        <button id="ghost">Hide ghost segments</button>
+      </div>
+    </div>
+
+    <div class="ctl">
+      <label>View</label>
+      <div class="row">
+        <button id="full">Full screen</button>
+        <button id="hide">Hide controls</button>
+      </div>
+    </div>
+
+    <p class="note">
+      <b>For the camera:</b> press <kbd>F</kbd> for full screen and <kbd>H</kbd> to hide these controls, so only the meter is visible.
+      Other keys: <kbd>Space</kbd> pause · <kbd>S</kbd> spike · <kbd>G</kbd> glitch.<br>
+      <b>Match the backend:</b> start the backend with <code>SIM_TIME_SCALE</code> equal to the speed above (e.g. ×60 → <code>SIM_TIME_SCALE=60</code>), otherwise its power figure is off by that factor.<br>
+      <b>Never set the value lower than before</b> while the backend is running: a meter can't go backwards, so every new reading will be rejected as a "register rollback".
+      If you must restart lower, clear old readings first: <code>TRUNCATE readings;</code>. The value is remembered when you reload this page.
+    </p>
+  </div>
+
+  <div class="hint" id="hint">H: show / hide controls · F: full screen</div>
+
+<script>
+  // ---------- Display format: matches the simulator and meters.digits=6, decimals=1 ----------
+  const DIGITS = 6, DECIMALS = 1;                 // "01234.5"
+  const MAX = Math.pow(10, DIGITS - DECIMALS);     // register max = 100000.0 kWh (rolls over to 0)
+  const STORE_KEY = 'fakeMeter.v1';
+
+  // Segments a..g as on a real display:  aaa / f   b / ggg / e   c / ddd
+  const PATTERNS = {
+    '0': 'abcdef', '1': 'bc', '2': 'abdeg', '3': 'abcdg', '4': 'bcfg',
+    '5': 'acdfg', '6': 'acdefg', '7': 'abc', '8': 'abcdefg', '9': 'abcdfg'
+  };
+
+  // Geometry of one digit in a 64 x 100 box (segment thickness T)
+  const T = 9, G = 2, L = 10, R = 50, TOP = 8, MID = 50, BOT = 92;
+  const hseg = (x1, x2, y) => `${x1},${y} ${x1 + T/2},${y - T/2} ${x2 - T/2},${y - T/2} ${x2},${y} ${x2 - T/2},${y + T/2} ${x1 + T/2},${y + T/2}`;
+  const vseg = (x, y1, y2) => `${x},${y1} ${x + T/2},${y1 + T/2} ${x + T/2},${y2 - T/2} ${x},${y2} ${x - T/2},${y2 - T/2} ${x - T/2},${y1 + T/2}`;
+  const SEG = {
+    a: hseg(L + G, R - G, TOP), g: hseg(L + G, R - G, MID), d: hseg(L + G, R - G, BOT),
+    f: vseg(L, TOP + G, MID - G), b: vseg(R, TOP + G, MID - G),
+    e: vseg(L, MID + G, BOT - G), c: vseg(R, MID + G, BOT - G)
+  };
+
+  // Build the six digit SVGs
+  const digitsEl = document.getElementById('digits');
+  const digitEls = [];
+  for (let i = 0; i < DIGITS; i++) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 64 100');
+    svg.setAttribute('class', 'digit');
+    svg.style.transform = 'skewX(-6deg)';          // slight slant, like most real meters
+    const segs = {};
+    for (const k of 'abcdefg') {
+      const p = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+      p.setAttribute('points', SEG[k]);
+      svg.appendChild(p); segs[k] = p;
+    }
+    const dp = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    dp.setAttribute('cx', 59); dp.setAttribute('cy', 92); dp.setAttribute('r', 4.5);
+    svg.appendChild(dp);
+    digitsEl.appendChild(svg);
+    digitEls.push({ segs, dp });
+  }
+
+  // ---------- State ----------
+  let kwh = 1234.5, loadW = 1200, speed = 60, paused = false;
+  let spikeUntil = 0, glitchUntil = 0, glitchIdx = DIGITS - 1;
+
+  function load() {
+    try {
+      const s = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
+      if (s && typeof s.kwh === 'number') { kwh = s.kwh; loadW = s.loadW ?? loadW; speed = s.speed ?? speed; }
+    } catch (e) { /* storage unavailable: start from defaults */ }
+  }
+  function save() {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify({ kwh, loadW, speed })); } catch (e) { /* ignore */ }
+  }
+
+  // Register shows truncated value (meters truncate, they don't round)
+  const shownText = (v) => (Math.floor(v * 10 + 1e-9) % (MAX * 10)).toString().padStart(DIGITS, '0');
+
+  function paint(el, pattern, dpOn, glitchPattern) {
+    for (const k of 'abcdefg') {
+      const on = pattern.includes(k);
+      const half = glitchPattern && !on && glitchPattern.includes(k);
+      el.segs[k].setAttribute('fill', on ? 'var(--lit)' : 'var(--ghost)');
+      if (half) { el.segs[k].setAttribute('fill', 'var(--lit)'); el.segs[k].setAttribute('fill-opacity', '0.45'); }
+      else el.segs[k].removeAttribute('fill-opacity');
+    }
+    el.dp.setAttribute('fill', dpOn ? 'var(--lit)' : 'var(--ghost)');
+  }
+
+  function render(now) {
+    const text = shownText(kwh);
+    const glitching = now < glitchUntil;
+    for (let i = 0; i < DIGITS; i++) {
+      const ch = text[i];
+      let gp = null;
+      if (glitching && i === glitchIdx) {
+        // mid-change: the next digit's segments start to appear while the old ones are still on
+        gp = PATTERNS[String((Number(ch) + 1) % 10)];
+      }
+      paint(digitEls[i], PATTERNS[ch], i === DIGITS - DECIMALS - 1, gp);
+    }
+    const effLoad = currentLoad(now);
+    document.getElementById('loadLabel').textContent = `Load: ${Math.round(effLoad).toLocaleString()} W` + (now < spikeUntil ? '  (SPIKE)' : '');
+    document.getElementById('stateLabel').textContent = `${paused ? 'Paused' : 'Running'} · ×${speed}`;
+  }
+
+  function currentLoad(now) {
+    return loadW + (now < spikeUntil ? 1800 : 0);
+  }
+
+  // ---------- Energy integration ----------
+  let last = performance.now(), saveTimer = 0, noise = 1;
+  function tick(now) {
+    const dt = (now - last) / 1000; last = now;
+    if (!paused && dt > 0 && dt < 5) {
+      if (Math.random() < 0.02) noise = 0.95 + Math.random() * 0.1;   // small load wobble (±5%)
+      const watts = currentLoad(now) * noise;
+      kwh += watts * dt * speed / 3.6e6;
+      if (kwh >= MAX) kwh -= MAX;                                    // register rollover, like a real meter
+    }
+    saveTimer += dt;
+    if (saveTimer > 1) { save(); saveTimer = 0; }
+    render(now);
+    requestAnimationFrame(tick);
+  }
+
+  // ---------- Controls ----------
+  const $ = (id) => document.getElementById(id);
+  function syncControls() {
+    $('startVal').value = (Math.floor(kwh * 10) / 10).toFixed(1);
+    $('load').value = loadW; $('loadVal').textContent = `${loadW} W`;
+    $('speed').value = String(speed);
+  }
+
+  // Setting a LOWER value needs a second click (no pop-up dialogs: they're blocked in some viewers)
+  let armedLower = null;
+  $('setVal').onclick = () => {
+    const v = Number($('startVal').value);
+    if (!(v >= 0 && v < MAX)) return;
+    if (v < kwh && armedLower !== v) {
+      armedLower = v;
+      $('setVal').textContent = 'Lower! Click again';
+      $('setVal').classList.add('warn');
+      return;
+    }
+    armedLower = null;
+    $('setVal').textContent = 'Set';
+    $('setVal').classList.remove('warn');
+    kwh = v; save();
+  };
+  $('load').oninput = (e) => { loadW = Number(e.target.value); $('loadVal').textContent = `${loadW} W`; save(); };
+  $('speed').onchange = (e) => { speed = Number(e.target.value); save(); };
+  const togglePause = () => { paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause'; };
+  $('pause').onclick = togglePause;
+  const doSpike = () => { spikeUntil = performance.now() + 30000; };
+  $('spike').onclick = doSpike;
+  const doGlitch = () => { glitchIdx = DIGITS - 1 - Math.floor(Math.random() * 2); glitchUntil = performance.now() + 600; };
+  $('glitch').onclick = doGlitch;
+  $('theme').onclick = () => {
+    const led = document.body.classList.toggle('led');
+    document.body.classList.toggle('lcd', !led);
+    $('theme').textContent = led ? 'Switch to LCD' : 'Switch to LED';
+  };
+  $('ghost').onclick = () => {
+    const off = document.body.classList.toggle('noghost');
+    $('ghost').textContent = off ? 'Show ghost segments' : 'Hide ghost segments';
+  };
+  const toggleFull = () => {
+    try {
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+      else document.exitFullscreen();
+    } catch (e) { /* not supported */ }
+  };
+  $('full').onclick = toggleFull;
+  const toggleControls = () => {
+    const hidden = $('controls').classList.toggle('hidden');
+    $('hint').style.display = hidden ? 'none' : '';
+  };
+  $('hide').onclick = toggleControls;
+
+  document.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    const k = e.key.toLowerCase();
+    if (k === 'h') toggleControls();
+    else if (k === 'f') toggleFull();
+    else if (k === ' ') { e.preventDefault(); togglePause(); }
+    else if (k === 's') doSpike();
+    else if (k === 'g') doGlitch();
+  });
+
+  load(); syncControls();
+  requestAnimationFrame((t) => { last = t; tick(t); });
+</script>
+</body>
+</html>
