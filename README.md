@@ -11,30 +11,33 @@ Term project for NTU COMME5047 Introduction to the Internet of Things. Industry 
  ┌──────────────┐  photo   ┌──────────────────────────┐   MQTT    ┌──────────────────────────┐
  │ mock digital │ ───────▶ │ Pi Camera → OCR → vote   │ ────────▶ │ server.js (Node.js)      │
  │ meter        │          │ AM2302 / DHT22 (GPIO 4)  │           │  validate → PostgreSQL   │
- │ (fake_meter  │          │ meter_agent.py           │           │  budget + env flags      │
+ │ (mock_meter  │          │ meter_agent.py           │           │  budget + env flags      │
  │  .html)      │          │                          │           │  dashboard on :3000      │
  └──────────────┘          └──────────────────────────┘           └──────────────────────────┘
 ```
 
 | Part | Where | What it does |
 |---|---|---|
-| Mock digital meter | `tools/fake_meter.html`, on a tablet | Draws a 6-digit 7-segment kWh display (LCD or LED style) that counts up. Stands in for a real meter in tests. |
+| Mock digital meter | `mock_meter.html`, on a tablet | Draws a 6-digit 7-segment kWh display (LCD or LED style) that counts up. Stands in for a real meter in tests. |
 | Edge agent | `edge/`, on the Raspberry Pi | Takes 5 photos, reads each with OCR, publishes only if at least 3 agree. Reads temperature and humidity in a background thread. |
 | Backend | `backend/server.js`, on the laptop | Receives MQTT, rejects bad readings, computes ΔkWh and power, checks the budget, raises environment flags, serves the dashboard and REST API. |
 | Database | `db/schema.sql` | PostgreSQL tables for meters, readings, budgets and environment data. |
-| Simulator | `simulator/simulate_pi.py` | Sends realistic meter readings, including occasional OCR mistakes, so the backend can run without the Pi. |
+| Simulator | `simulator/simulate_pi.py` | Sends realistic meter readings, including occasional OCR mistakes, and temperature/humidity, so the backend can run without the Pi. |
 
 ## Repository layout
 
 ```
 ├─ setup.sh               one-time system setup on the laptop (needs sudo)
-├─ run.sh                 start backend + simulator; `bash run.sh stop` to stop
+├─ run.sh                 start the backend (with or without the simulator); `bash run.sh stop` to stop
+├─ mock_meter.html        mock digital meter page for the tablet
 ├─ db/schema.sql          database schema (safe to re-run)
 ├─ backend/
 │  ├─ server.js           MQTT ingest, validation, budget, environment flags, REST, Socket.IO
-│  └─ public/index.html   dashboard
+│  └─ public/
+│     ├─ index.html        dashboard
+│     └─ vendor/           Chart.js, Tailwind CSS and the 7-segment font, served locally (no internet needed)
 ├─ simulator/
-│  └─ simulate_pi.py      fake edge node for testing without hardware
+│  └─ simulate_pi.py      stands in for the Pi when testing without hardware
 ├─ edge/                  runs on the Raspberry Pi
 │  ├─ meter_agent.py      main program: camera → OCR → MQTT, plus temperature/humidity
 │  ├─ camera.py           opens the camera once and locks exposure
@@ -46,8 +49,7 @@ Term project for NTU COMME5047 Introduction to the Internet of Things. Industry 
 │  ├─ capture.py          take test photos
 │  ├─ ocr_test.py         run the OCR on saved photos
 │  ├─ env_test.py         check the temperature/humidity sensor on its own
-│  └─ simulate_pi.py      copy of the simulator
-└─ tools/fake_meter.html  mock digital meter page for the tablet
+│  └─ install_service.sh  run meter_agent.py on boot (systemd)
 ```
 
 ## Quick start: software only (no Pi needed)
@@ -59,7 +61,9 @@ sudo bash setup.sh   # once: installs Node.js, PostgreSQL, Mosquitto, Python ven
 bash run.sh          # starts the backend and the simulator
 ```
 
-Open http://localhost:3000. Readings arrive every 5 s. The simulator runs at 60× real time by default, so the budget moves quickly. Change this with `TIME_SCALE=1 bash run.sh`.
+Open http://localhost:3000. Meter readings arrive every 5 s and temperature/humidity every 10 s. The simulator runs at 60× real time by default, so the budget moves quickly. Change this with `TIME_SCALE=1 bash run.sh`.
+
+To see the environment flags, start the simulator with a scenario: `ENV_SCENARIO=humid bash run.sh` (high humidity, then condensation risk) or `ENV_SCENARIO=hot bash run.sh` (rapid rise, then high temperature). Each takes about 5 minutes.
 
 Logs are in `logs/`. Stop everything with `bash run.sh stop`.
 
@@ -83,7 +87,7 @@ Check it with `python3 edge/env_test.py`. Breathe on the sensor: the humidity sh
 
 ### 2. Point the camera at the meter
 
-Open `tools/fake_meter.html` in the tablet's browser, or use a real meter. Mount the camera 20–30 cm away. Then, on the Pi:
+Open `mock_meter.html` in the tablet's browser, or use a real meter. Mount the camera 20–30 cm away. Then, on the Pi:
 
 ```bash
 cd edge
@@ -114,15 +118,23 @@ Useful options:
 
 Edge dependencies: `picamera2`, OpenCV (`cv2`), NumPy, and `paho-mqtt`.
 
-### 4. Start the backend for real hardware
-
-`run.sh` always starts the simulator and sets `SIM_TIME_SCALE=60`, so don't use it with the real Pi. Start the backend on its own at real-time speed:
+To start the agent automatically on boot, and restart it if it crashes:
 
 ```bash
-cd backend
-npm install                                   # first time only
-MQTT_URL=mqtt://<broker address>:1883 node server.js
+bash install_service.sh                  # broker on this Pi; add any meter_agent.py options after it
+journalctl -u meter-agent -f             # watch its output
 ```
+
+### 4. Start the backend for real hardware
+
+Start the backend **without** the simulator. Two publishers on the same meter give duplicate, jumping readings.
+
+```bash
+bash run.sh stop                                              # make sure the simulator is not running
+MQTT_URL=mqtt://<broker address>:1883 bash run.sh backend     # real-time speed (x1)
+```
+
+If the mock digital meter runs faster than real time, give the backend the same speed so the power figure is right, e.g. `TIME_SCALE=60` for ×60.
 
 If Mosquitto runs on the Pi, use the Pi's IP address here and `--host localhost` on the Pi.
 
@@ -145,7 +157,13 @@ If Mosquitto runs on the Pi, use the Pi's IP address here and `--host localhost`
 3. the value is lower than the last valid reading (the register cannot go backwards);
 4. the value jumped by more than `MAX_DELTA_KWH` in one reading.
 
+**Delivery.** The backend keeps a persistent MQTT session, so the broker holds readings sent while the laptop is asleep or restarting and delivers them when it reconnects. Messages are handled one at a time, in order. A message that arrives twice (same meter, timestamp and `seq`) is stored once.
+
+**Linked environment.** Each meter reading, valid or rejected, is linked to the temperature/humidity reading closest in time (`readings.env_id`). The view `readings_with_env` joins the two for analysis, and the dashboard's readings table shows the linked air temperature and humidity.
+
 **Budget.** The backend adds up ΔkWh since the start of the day or month. It warns at a set percentage (default 80%) and alarms at 100%. The limit and the warning percentage can be changed from the dashboard.
+
+**Temperature and humidity.** The Pi retries failed sensor reads, drops impossible values and single-read spikes (more than 5 °C or 20 %RH from the recent median, unless the next read confirms it) and sends the median of the last 3 reads. The backend drops anything outside the sensor's range (−40 to 80 °C, 0 to 100 %RH). Dew point uses the Magnus formula with a = 17.625 and b = 243.04 °C, on the Pi and in the backend.
 
 **Environment flags.** Each temperature/humidity message is checked against limits that can be edited from the dashboard. Every flag is logged as an event with a start and end time.
 
@@ -172,10 +190,11 @@ Set these as environment variables before `node server.js`.
 | `MAX_DELTA_KWH` | 1.0 | Reject larger jumps per reading |
 | `SIM_TIME_SCALE` | 1 | Must match the simulator's `--time-scale` (`run.sh` sets 60) |
 | `POWER_WINDOW` | 6 | Readings averaged for the power estimate |
-| `BUDGET_TZ` | `Asia/Singapore` | Time zone for the start of the budget day or month |
+| `BUDGET_TZ` | `Asia/Taipei` | Time zone for the start of the budget day or month |
 | `ENV_OFFLINE_SEC` | 60 | No environment data for this long → sensor offline |
 | `READING_GAP_SEC` | 60 | No meter reading for this long (in humid air) → meter may be fogged |
 | `ENV_STUCK_MIN` | 30 | Identical environment values for this long → sensor stuck |
+| `ENV_JOIN_SEC` | 30 | Link each meter reading to the temperature/humidity reading closest in time, at most this far apart |
 
 ## REST API
 
@@ -188,14 +207,22 @@ Set these as environment variables before `node server.js`.
 | GET | `/api/env/:meter` | Latest environment readings, active flags and limits |
 | GET | `/api/env-events/:meter` | Environment event log |
 | PUT | `/api/env-limits/:meter` | Change the environment limits |
+| GET | `/api/analysis/env-rejections/:meter?hours=24` | OCR rejection rate per 2 °C temperature band and per dew-point-margin band, each with a 95% (Wilson) interval |
 | GET | `/api/health` | Database and MQTT status |
 
 The dashboard also receives live updates over Socket.IO: `reading`, `budget`, `alarm`, `edge_status`, `env`, `env_flags` and `env_limits`.
 
+## Dashboard styles
+
+The dashboard's CSS (`backend/public/vendor/tailwind.css`) is built from the Tailwind classes used in `index.html`. If you add new classes, rebuild it:
+
+```bash
+npx tailwindcss@3.4.16 -o backend/public/vendor/tailwind.css --content backend/public/index.html --minify
+```
+
 ## Known limits
 
 - The database password is in `setup.sh` and the default `DATABASE_URL`. Change it before sharing a deployment.
-- The dashboard loads some libraries from the internet, so it needs a connection to style the page and draw charts.
 - Tests so far use the mock digital meter on a tablet. A real LCD behind glass adds glare, and a multiplexed LED display can flicker.
 
 ## Team

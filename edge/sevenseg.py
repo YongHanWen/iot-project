@@ -21,7 +21,7 @@ import numpy as np
 # Size of one digit box after flattening (pixels). Bigger = slower, not more accurate.
 CELL_W, CELL_H = 100, 160
 MARGIN = 16          # extra pixels kept around the digit strip, so each digit box can be nudged
-DEFAULT_GAP = 0.43   # space between two digits, as a fraction of one digit's width (fits the fake meter page)
+DEFAULT_GAP = 0.43   # space between two digits, as a fraction of one digit's width (fits the mock meter page)
 # Each digit box may slide this far (pixels) to sit exactly on its digit. This is what makes the
 # reading tolerant of camera angle, small bumps and imperfect calibration.
 MAX_DX, MAX_DY, SHIFT_STEP = 12, 12, 2
