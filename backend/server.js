@@ -17,11 +17,12 @@ const CFG = {
   minConfidence: Number(process.env.MIN_CONFIDENCE || 0.8),
   maxDeltaKwh: Number(process.env.MAX_DELTA_KWH || 1.0),   // per reading; larger => misread
   timeScale: Number(process.env.SIM_TIME_SCALE || 1),       // match simulator --time-scale
-  tz: process.env.BUDGET_TZ || 'Asia/Singapore',
+  tz: process.env.BUDGET_TZ || 'Asia/Taipei',
   powerWindow: Number(process.env.POWER_WINDOW || 6),       // readings used to estimate power
   envOfflineSec: Number(process.env.ENV_OFFLINE_SEC || 60),  // no env data this long => sensor offline
   readingGapSec: Number(process.env.READING_GAP_SEC || 60),  // no meter reading this long => OCR not reading
   stuckMin: Number(process.env.ENV_STUCK_MIN || 30),         // identical env values this long => sensor stuck
+  envJoinSec: Number(process.env.ENV_JOIN_SEC || 30),       // link a meter reading to env data at most this far apart
 };
 
 const pool = new Pool({ connectionString: CFG.dbUrl });
@@ -99,6 +100,21 @@ async function envLimits(meterId) {
   return l;
 }
 
+// Dew point (°C), Magnus formula with the Alduchov & Eskridge (1996) coefficients. Same as edge/env_sensor.py.
+const MAGNUS_A = 17.625, MAGNUS_B = 243.04;
+function dewPoint(tempC, rh) {
+  const g = Math.log(Math.max(rh, 0.1) / 100) + (MAGNUS_A * tempC) / (MAGNUS_B + tempC);
+  return (MAGNUS_B * g) / (MAGNUS_A - g);
+}
+
+// Wilson 95% interval for k successes out of n
+function wilson(k, n, z = 1.96) {
+  if (!n) return [null, null];
+  const p = k / n, d = 1 + (z * z) / n;
+  const c = p + (z * z) / (2 * n), w = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
+  return [+((c - w) / d).toFixed(4), +((c + w) / d).toFixed(4)];
+}
+
 // Pure rules: reading + context + limits -> list of { flag, level, message }
 function evaluateEnv(r, ctx, L) {
   const out = [];
@@ -171,10 +187,12 @@ async function handleEnv(meterId, msg) {
     return;
   }
   const ts = msg.ts ? new Date(msg.ts) : new Date();
+  if (await isDuplicate('env_readings', meterId, ts, msg)) {
+    return console.log(`[env] ${meterId} duplicate message seq ${msg.seq} ignored`);
+  }
   let dew = Number(msg.dew_point_c);
   if (!Number.isFinite(dew)) {                      // Magnus formula, same as the Pi
-    const g = Math.log(Math.max(rh, 0.1) / 100) + (17.62 * temp) / (243.12 + temp);
-    dew = +((243.12 * g) / (17.62 - g)).toFixed(1);
+    dew = +dewPoint(temp, rh).toFixed(1);
   }
   const r = { temp_c: temp, rh, dew_point_c: dew };
   lastEnvAt.set(meterId, new Date());
@@ -204,9 +222,11 @@ async function handleEnv(meterId, msg) {
   const flags = activeList(meterId);
 
   const { rows: [row] } = await pool.query(
-    `INSERT INTO env_readings (meter_id, ts, temp_c, rh, dew_point_c, flags) VALUES ($1,$2,$3,$4,$5,$6)
+    `INSERT INTO env_readings (meter_id, ts, temp_c, rh, dew_point_c, flags, seq) VALUES ($1,$2,$3,$4,$5,$6,$7)
+     ON CONFLICT (meter_id, ts, seq) WHERE seq IS NOT NULL DO NOTHING
      RETURNING id, meter_id, ts, temp_c::float, rh::float, dew_point_c::float, flags`,
-    [meterId, ts, temp, rh, dew, flags.map((f) => f.flag)]);
+    [meterId, ts, temp, rh, dew, flags.map((f) => f.flag), seqOf(msg)]);
+  if (!row) return console.log(`[env] ${meterId} duplicate message seq ${msg.seq} ignored`);
   io.emit('env', { reading: row, flags });
   console.log(`[env] ${meterId} ${temp} °C ${rh} %RH dew ${dew} °C ` +
     (flags.length ? flags.map((f) => `${f.level}:${f.flag}`).join(' ') : 'ok'));
@@ -223,9 +243,31 @@ setInterval(async () => {
 }, 15000);
 
 // ---------- ingest ----------
+// MQTT QoS 1 can deliver the same message twice: same meter, same timestamp, same seq.
+const seqOf = (msg) => (Number.isInteger(msg.seq) ? msg.seq : null);
+async function isDuplicate(table, meterId, ts, msg) {
+  if (seqOf(msg) === null) return false;
+  const { rowCount } = await pool.query(
+    `SELECT 1 FROM ${table} WHERE meter_id = $1 AND ts = $2 AND seq = $3`, [meterId, ts, seqOf(msg)]);
+  return rowCount > 0;
+}
+
+// The environment reading closest in time to a meter reading (at most envJoinSec apart), or null.
+async function nearestEnvId(meterId, ts) {
+  const { rows: [e] } = await pool.query(
+    `SELECT id FROM env_readings
+      WHERE meter_id = $1 AND ts BETWEEN $2::timestamptz - make_interval(secs => $3)
+                                     AND $2::timestamptz + make_interval(secs => $3)
+      ORDER BY abs(extract(epoch FROM ts - $2::timestamptz)) LIMIT 1`, [meterId, ts, CFG.envJoinSec]);
+  return e ? e.id : null;
+}
+
 async function handleReading(meterId, msg) {
   lastReadingAt.set(meterId, Date.now());
   const ts = msg.ts ? new Date(msg.ts) : new Date();
+  if (await isDuplicate('readings', meterId, ts, msg)) {
+    return console.log(`[ingest] ${meterId} duplicate message seq ${msg.seq} ignored`);
+  }
   const kwh = typeof msg.kwh === 'number' && Number.isFinite(msg.kwh) ? msg.kwh : null;
   const conf = typeof msg.confidence === 'number' ? msg.confidence : null;
 
@@ -253,11 +295,20 @@ async function handleReading(meterId, msg) {
   if (reject) delta = null;
 
   const { rows: [row] } = await pool.query(
-    `INSERT INTO readings (meter_id, ts, raw_text, kwh, delta_kwh, power_w, confidence, is_valid, reject_reason)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+    `INSERT INTO readings (meter_id, ts, raw_text, kwh, delta_kwh, power_w, confidence, is_valid, reject_reason,
+                           seq, env_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+     ON CONFLICT (meter_id, ts, seq) WHERE seq IS NOT NULL DO NOTHING
      RETURNING id, meter_id, ts, raw_text, kwh::float, delta_kwh::float, power_w::float,
-               confidence, is_valid, reject_reason`,
-    [meterId, ts, msg.raw_text ?? null, kwh ?? 0, delta, powerW, conf, !reject, reject]);
+               confidence, is_valid, reject_reason, env_id`,
+    [meterId, ts, msg.raw_text ?? null, kwh ?? 0, delta, powerW, conf, !reject, reject,
+     seqOf(msg), await nearestEnvId(meterId, ts)]);
+  if (!row) return console.log(`[ingest] ${meterId} duplicate message seq ${msg.seq} ignored`);
+  if (row.env_id) {                       // add the linked temperature/humidity for the dashboard table
+    const { rows: [e] } = await pool.query(
+      'SELECT temp_c::float, rh::float, dew_point_c::float FROM env_readings WHERE id = $1', [row.env_id]);
+    if (e) Object.assign(row, { env_temp_c: e.temp_c, env_rh: e.rh, env_dew_point_c: e.dew_point_c });
+  }
 
   const budget = await budgetStatus(meterId);
   io.emit('reading', { reading: row, budget });
@@ -274,13 +325,21 @@ async function handleReading(meterId, msg) {
     (reject ? `REJECTED: ${reject}` : `budget ${budget?.pct}% ${budget?.state}`));
 }
 
-const mq = mqtt.connect(CFG.mqttUrl, { clientId: 'meter-backend', clean: true });
+// Persistent session: with a fixed clientId and clean: false, the broker keeps QoS 1 messages for the
+// backend while it is down (laptop asleep, restart) and delivers them when it reconnects.
+const mq = mqtt.connect(CFG.mqttUrl, { clientId: 'meter-backend', clean: false });
 mq.on('connect', () => {
   console.log(`[mqtt] connected ${CFG.mqttUrl}`);
   mq.subscribe(['ntu/iot/lab/+/reading', 'ntu/iot/lab/+/status', 'ntu/iot/lab/+/env'], { qos: 1 });
 });
 mq.on('error', (e) => console.error('[mqtt]', e.message));
-mq.on('message', async (topic, buf) => {
+// Messages are handled one at a time, in arrival order. Each reading is compared with the previous valid one,
+// so handling two at once (e.g. a backlog delivered after a restart) would compare both with the same value.
+let ingestQueue = Promise.resolve();
+mq.on('message', (topic, buf) => {
+  ingestQueue = ingestQueue.then(() => handleMessage(topic, buf));
+});
+async function handleMessage(topic, buf) {
   const [, , , meterId, kind] = topic.split('/');
   if (kind !== 'reading' && kind !== 'status' && kind !== 'env') return;
   if (kind === 'status') {
@@ -297,7 +356,7 @@ mq.on('message', async (topic, buf) => {
   } catch (e) {
     console.error(`[ingest] ${topic}:`, e.message);
   }
-});
+}
 
 // ---------- REST ----------
 const wrap = (fn) => (req, res) => fn(req, res).catch((e) => res.status(500).json({ error: e.message }));
@@ -309,9 +368,11 @@ app.get('/api/meters', wrap(async (_req, res) => {
 app.get('/api/readings/:meter', wrap(async (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 120, 2000);
   const { rows } = await pool.query(
-    `SELECT id, meter_id, ts, raw_text, kwh::float, delta_kwh::float, power_w::float,
-            confidence, is_valid, reject_reason
-       FROM readings WHERE meter_id = $1 ORDER BY ts DESC LIMIT $2`, [req.params.meter, limit]);
+    `SELECT r.id, r.meter_id, r.ts, r.raw_text, r.kwh::float, r.delta_kwh::float, r.power_w::float,
+            r.confidence, r.is_valid, r.reject_reason, r.env_id,
+            e.temp_c::float AS env_temp_c, e.rh::float AS env_rh, e.dew_point_c::float AS env_dew_point_c
+       FROM readings r LEFT JOIN env_readings e ON e.id = r.env_id
+      WHERE r.meter_id = $1 ORDER BY r.ts DESC LIMIT $2`, [req.params.meter, limit]);
   res.json(rows.reverse());
 }));
 
@@ -362,6 +423,36 @@ app.put('/api/env-limits/:meter', wrap(async (req, res) => {
     [req.params.meter, ...keys.map((k) => L[k])]);
   io.emit('env_limits', { meter_id: req.params.meter, limits: L });
   res.json(L);
+}));
+
+// OCR rejections vs temperature and dew-point margin (report Section VI-H, Table XVIII).
+// Each band: readings, rejected, rate and a Wilson 95% interval. Readings with no linked env data are counted apart.
+app.get('/api/analysis/env-rejections/:meter', wrap(async (req, res) => {
+  const hours = Math.min(Number(req.query.hours) || 24, 24 * 90);
+  const { rows } = await pool.query(
+    `SELECT is_valid, temp_c::float AS t, (temp_c - dew_point_c)::float AS margin
+       FROM readings_with_env
+      WHERE meter_id = $1 AND ts >= now() - make_interval(hours => $2)`, [req.params.meter, hours]);
+  const linked = rows.filter((r) => r.t !== null);
+  const bands = (key, edges, label) => {
+    const out = [];
+    for (let i = 0; i < edges.length - 1; i++) {
+      const inBand = linked.filter((r) => r[key] !== null && r[key] >= edges[i] && r[key] < edges[i + 1]);
+      if (!inBand.length) continue;
+      const rej = inBand.filter((r) => !r.is_valid).length;
+      out.push({ band: label(edges[i], edges[i + 1]), n: inBand.length, rejected: rej,
+        rate: +(rej / inBand.length).toFixed(4), ci95: wilson(rej, inBand.length) });
+    }
+    return out;
+  };
+  const tEdges = []; for (let t = -40; t <= 80; t += 2) tEdges.push(t);
+  res.json({
+    meter_id: req.params.meter, hours,
+    readings: rows.length, linked: linked.length, unlinked: rows.length - linked.length,
+    by_temperature: bands('t', tEdges, (a, b) => `${a} to ${b} °C`),
+    by_dew_point_margin: bands('margin', [-Infinity, 3, 6, 9, Infinity],
+      (a, b) => (a === -Infinity ? `under ${b} °C` : b === Infinity ? `${a} °C or more` : `${a} to ${b} °C`)),
+  });
 }));
 
 app.get('/api/health', wrap(async (_req, res) => {

@@ -36,8 +36,9 @@ def find_device():
 
 
 def dew_point(temp_c, rh):
-    """Dew point (C): the temperature at which water would condense out of this air (Magnus formula)."""
-    b, c = 17.62, 243.12
+    """Dew point (C): the temperature at which water would condense out of this air.
+    Magnus formula with the Alduchov & Eskridge (1996) coefficients, same as the backend."""
+    b, c = 17.625, 243.04
     g = math.log(max(rh, 0.1) / 100.0) + b * temp_c / (c + temp_c)
     return c * g / (b - g)
 

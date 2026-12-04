@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Meter Inspection Dashboard</title>
-<script src="https://cdn.tailwindcss.com/3.4.16"></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<link rel="stylesheet" href="/vendor/tailwind.css"><!-- built from this page: see README "Dashboard styles" -->
+<script src="/vendor/chart.umd.js"></script>
 <script src="/socket.io/socket.io.js"></script>
 <style>
   @font-face {
     font-family: "DSEG7";
-    src: url("https://cdn.jsdelivr.net/npm/dseg@0.46.0/fonts/DSEG7-Classic/DSEG7Classic-Bold.woff2") format("woff2");
+    src: url("/vendor/DSEG7Classic-Bold.woff2") format("woff2");
   }
   :root {
     --bg: #f4f4f2; --surface: #fcfcfb; --border: #e2e1dc;
@@ -144,7 +144,7 @@
     </div>
     <div class="overflow-x-auto mt-2">
       <table class="text-sm w-full">
-        <thead class="tm text-xs text-left"><tr><th>Time</th><th>OCR text</th><th class="text-right">Δ kWh</th><th class="text-right">Power W</th><th class="text-right">Conf.</th><th>Status</th></tr></thead>
+        <thead class="tm text-xs text-left"><tr><th>Time</th><th>OCR text</th><th class="text-right">Δ kWh</th><th class="text-right">Power W</th><th class="text-right">Conf.</th><th class="text-right">Air</th><th>Status</th></tr></thead>
         <tbody id="rows"></tbody>
       </table>
     </div>
@@ -205,7 +205,8 @@ function addReading(r, redraw = true) {
     : `<span style="color:var(--critical)">✕</span> <span class="t2">${r.reject_reason}</span>`;
   tr.innerHTML = `<td class="tm">${fmtTime(r.ts)}</td><td class="font-mono">${r.raw_text ?? '–'}</td>
     <td class="text-right">${r.delta_kwh ?? '–'}</td><td class="text-right">${r.power_w ?? '–'}</td>
-    <td class="text-right">${r.confidence?.toFixed(2) ?? '–'}</td><td>${st}</td>`;
+    <td class="text-right">${r.confidence?.toFixed(2) ?? '–'}</td>
+    <td class="text-right tm">${r.env_temp_c != null ? `${r.env_temp_c.toFixed(1)} °C · ${r.env_rh.toFixed(0)} %` : '–'}</td><td>${st}</td>`;
   $('rows').prepend(tr);
   while ($('rows').children.length > 25) $('rows').lastChild.remove();
 

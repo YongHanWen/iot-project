@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS budgets (
 );
 
 INSERT INTO meters (meter_id, location, display_type, digits, decimals)
-VALUES ('MTR-01', 'NTU EEE Lab S2-B2c', '7SEG_LCD', 6, 1)
+VALUES ('MTR-01', 'Lab bench (mock digital meter)', '7SEG_LCD', 6, 1)
 ON CONFLICT (meter_id) DO NOTHING;
 
 INSERT INTO budgets (meter_id, period, limit_kwh, warn_pct)
@@ -81,3 +81,17 @@ CREATE TABLE IF NOT EXISTS env_limits (
 );
 
 INSERT INTO env_limits (meter_id) VALUES ('MTR-01') ON CONFLICT (meter_id) DO NOTHING;
+
+-- ---------- Duplicate protection and env link (added Dec 2026; safe to re-run) ----------
+-- MQTT QoS 1 can deliver a message twice. A repeat has the same meter, timestamp and seq, so it is skipped.
+ALTER TABLE readings     ADD COLUMN IF NOT EXISTS seq INTEGER;
+ALTER TABLE env_readings ADD COLUMN IF NOT EXISTS seq INTEGER;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_readings_meter_ts_seq ON readings (meter_id, ts, seq) WHERE seq IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_env_meter_ts_seq ON env_readings (meter_id, ts, seq) WHERE seq IS NOT NULL;
+
+-- Each meter reading points to the temperature/humidity reading closest in time (at most ENV_JOIN_SEC apart)
+ALTER TABLE readings ADD COLUMN IF NOT EXISTS env_id BIGINT REFERENCES env_readings(id);
+
+CREATE OR REPLACE VIEW readings_with_env AS
+SELECT r.*, e.temp_c, e.rh, e.dew_point_c
+  FROM readings r LEFT JOIN env_readings e ON e.id = r.env_id;
