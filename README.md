@@ -97,30 +97,45 @@ In parallel, every 10 s the Pi reads the DHT22 and publishes temperature, humidi
 
 The laptop runs the backend, the database and the dashboard. Do this once, whichever way you later run the system.
 
-**Why WSL2 Ubuntu?** It is not required. The backend is plain Node.js and PostgreSQL, which also run directly on Windows. We use WSL2 because `setup.sh` and `run.sh` are bash scripts for Ubuntu, so the whole setup is one command, and every command in this README (including the test guide in Section 7) is written for that terminal. If you would rather not use WSL2, follow 4.2 instead.
+**Why WSL2 Ubuntu?** It is not required. The backend is plain Node.js and PostgreSQL, which also run directly on Windows. We use WSL2 (Ubuntu inside Windows) because `setup.sh` and `run.sh` are bash scripts for Ubuntu, so the whole setup is one command, and every laptop command in this README is written for that terminal. If you would rather not use WSL2, follow 4.4 instead.
 
-### 4.1 Recommended: WSL2 Ubuntu
+### 4.1 Open the Ubuntu terminal
 
-First get the code into Ubuntu (skip this if you already have the folder). In the Ubuntu (WSL2) terminal:
+1. Press the **Windows** key, type **Ubuntu**, and open it (or open **Windows Terminal** and choose **Ubuntu** from the **⌄** menu next to the tabs). A black window with a prompt like `user@LAPTOP-XXXX:~$` is the **laptop terminal** used everywhere below.
+2. **No Ubuntu yet?** Open **PowerShell as administrator** (right-click Start → *Terminal (Admin)*), run `wsl --install -d Ubuntu`, restart the laptop, open Ubuntu, and choose a user name and password when asked.
+3. **Forgot the Ubuntu password** (needed for `sudo`)? In PowerShell: `wsl -u root`, then `passwd <your-ubuntu-user-name>`, type the new password twice, then `exit`.
+4. A **second laptop terminal**, when a step asks for one: in Windows Terminal click **+** (or **⌄ → Ubuntu**) for a new tab.
+
+When you type a password in the terminal nothing appears on screen; that is normal. Type it and press Enter.
+
+### 4.2 Get the code
+
+In the laptop terminal:
 
 ```bash
-sudo apt-get update && sudo apt-get install -y git   # if git is missing
+sudo apt-get update && sudo apt-get install -y git
 cd ~
 git clone https://github.com/YongHanWen/iot-project.git
 cd iot-project
 ```
 
-Every later laptop command in this README is run from this `iot-project` folder. To get the latest version later: `cd ~/iot-project && git pull`.
+Already have the folder? Update it instead: `cd ~/iot-project && git pull`.
 
-Then, still in `~/iot-project`:
+Every later laptop command in this README is run from `~/iot-project`. If you open a new terminal, type `cd ~/iot-project` first.
+
+### 4.3 Install everything
+
+Still in `~/iot-project`:
 
 ```bash
 sudo bash setup.sh   # installs Node.js, PostgreSQL, Mosquitto (+ clients), Python venv; creates the database
 ```
 
-It is done when the last line says `Setup complete: mosquitto=active postgresql=active`. `run.sh` installs the backend's Node packages the first time it runs. **Next: [What to do after setup](#what-to-do-after-setup).**
+It takes a few minutes. It is done when the last line says `Setup complete: mosquitto=active postgresql=active`. Messages such as `NOTICE: ... does not exist, skipping` are normal. `run.sh` installs the backend's Node packages the first time it runs. It is safe to run `setup.sh` again later.
 
-### 4.2 Alternative: Windows Command Prompt, without WSL
+**Next: [What to do after setup](#what-to-do-after-setup).**
+
+### 4.4 Alternative: Windows Command Prompt, without WSL
 
 We have not tested this path ourselves; the code has nothing Linux-specific, but the scripts do not run in Command Prompt, so each step is done by hand.
 
@@ -152,7 +167,7 @@ We have not tested this path ourselves; the code has nothing Linux-specific, but
 Setup on the laptop is finished when `setup.sh` ends with `Setup complete: mosquitto=active postgresql=active`. Then:
 
 1. **Optional, 2 minutes: check the laptop side works.** In `~/iot-project`, run `bash run.sh`, open http://localhost:3000 in your Windows browser, and watch a reading arrive every 5 s. Then stop it with `bash run.sh stop`. This uses the simulator (Path 1, Section 5); you do not need it again for the real system.
-2. **Set up the Raspberry Pi, once:** Section 6, Part A.
+2. **Put the hardware together and set up the Raspberry Pi, once:** Section 6, Part 0 (camera, sensor, power, hotspot) and Part A (login, software, broker, sensor driver, tablet page, calibration).
 3. **Run the real system:** Section 6, Part B. Do this every session.
 4. **Run the tests:** Section 7.
 
@@ -188,16 +203,92 @@ Logs are in `logs/`. Stop everything with `bash run.sh stop`.
 
 ## 6. Path 2: run with the Raspberry Pi
 
-You need two terminals:
+This section goes in order: **Part 0** puts the hardware together, **Part A** sets up the Pi once, **Part B** is what you do every session. Skip any step that is already done.
 
-- **Laptop terminal:** WSL2 Ubuntu, in `~/iot-project`.
-- **Pi terminal:** on the Pi's own desktop, through Raspberry Pi Connect, or over SSH from the laptop terminal: `ssh <user>@<pi-ip>` (`<user>` is the Pi's user name; `<pi-ip>` is found in step A2).
+You will use two terminals:
 
-Every step below says which one to use.
+- **Laptop terminal:** Ubuntu (WSL2), in `~/iot-project` (Section 4.1).
+- **Pi terminal:** a terminal running on the Pi. Either open it on the Pi's own desktop, or log in from the laptop terminal with `ssh` (step A0.4). Through Raspberry Pi Connect also works.
+
+Every step says which one to use.
+
+### Part 0: hardware (once, with the Pi switched off)
+
+**0.1 What you need**
+
+| Item | Note |
+|---|---|
+| Raspberry Pi 4 | |
+| microSD card (32 GB) with Raspberry Pi OS | Bookworm. If you write a new card with **Raspberry Pi Imager**, open *Edit settings* (OS customisation) and set a user name and password, your **phone hotspot's** Wi-Fi name and password, and, on the *Services* tab, **Enable SSH**. |
+| Pi power supply: USB-C, 5 V 3 A | The official Raspberry Pi supply. See 0.4 about powering from the laptop. |
+| Pi Camera Module (v1, OV5647) with its ribbon cable | |
+| AM2302 / DHT22 module and 3 female–female jumper wires | The 3-pin module, which has its pull-up resistor built in |
+| Camera mount | Clamp or stand that holds the camera 20–30 cm from the tablet |
+| Tablet | Shows the mock digital meter |
+| Laptop | Backend, database, dashboard (Section 4) |
+| Phone with a Wi-Fi hotspot | The network for all three devices; see 0.5 |
+
+**0.2 Connect the camera**
+
+1. Make sure the Pi is unplugged.
+2. Find the camera connector on the Pi 4: the narrow slot labelled **CAMERA**, between the micro-HDMI ports and the black audio jack.
+3. Gently pull the connector's plastic clip up (about 1–2 mm; it stays attached).
+4. Push the ribbon cable in, straight and all the way, with the **silver contacts facing the HDMI ports** (the blue strip faces the audio jack).
+5. Push the clip back down. Tug the cable lightly: it should not move.
+6. The other end is usually already plugged into the camera. If not, open its clip the same way and insert the cable with the silver contacts facing the camera's circuit board.
+
+**0.3 Connect the DHT22**
+
+With the Pi still unplugged, connect the three wires to the 40-pin header (the double row of pins along one long edge). The header has an **inner row** (closer to the middle of the board: pins 1, 3, 5, 7, …) and an **outer row** (along the board's edge: pins 2, 4, 6, …). **Pin 1** is on the inner row at the end **farthest from the USB ports**; on the underside of the board its solder pad is square.
+
+| Sensor wire | Pi pin | Where |
+|---|---|---|
+| Red / **+** / VCC (3.3 V) | pin 1 | inner row, 1st pin from the end farthest from the USB ports |
+| Yellow / **out** / data | pin 7 | inner row, 4th pin (GPIO 4) |
+| Black / **−** / GND | pin 6 | outer row, 3rd pin |
+
+Check the labels printed on your module: the order of its pins may differ from the wire colours. Keep the sensor on the wires a few centimetres away from the Pi, so the board's heat does not raise the reading.
+
+**0.4 Power**
+
+Plug the Pi's own USB-C power supply into the Pi and into a wall socket. The red light comes on and the Pi starts.
+
+> **Powering from the laptop's USB port is not recommended.** A Pi 4 with a camera needs 5 V at up to 3 A; most laptop USB ports give far less, and the Pi then slows down, drops the camera, or corrupts the SD card. If you must, use a laptop USB-C port with USB Power Delivery and check on the Pi (step A0) that `vcgencmd get_throttled` prints `throttled=0x0`; anything else means the power is too weak.
+>
+> The laptop and the Pi do **not** need a cable between them: they talk over Wi-Fi (0.5).
+
+**0.5 Network: one phone hotspot for all three devices**
+
+Turn on the phone's hotspot and connect the **laptop**, the **Pi** and the **tablet** to it. We use a hotspot because the campus Wi-Fi blocks traffic between devices, so the laptop could not reach the Pi. The hotspot also gives the Pi internet access (for `apt-get` and the clock).
+
+- Laptop and tablet: pick the hotspot in their Wi-Fi settings.
+- Pi: if you set the hotspot in Raspberry Pi Imager (0.1), it joins by itself. Otherwise see A0.2.
 
 ### Part A: set up the Pi (once)
 
-Skip any step that is already done on your Pi.
+**A0. First login and the Pi's address**
+
+1. **Wait** about a minute after powering on.
+2. **Join the hotspot, if the Pi has not.** With a monitor, keyboard and mouse on the Pi: click the Wi-Fi icon at the top right of the desktop and pick the hotspot. Without a desktop, in a Pi terminal: `sudo nmcli dev wifi connect "<hotspot name>" password "<hotspot password>"`.
+3. **Find the Pi's IP address** (`<pi-ip>` everywhere below). Any one of these:
+   - on the phone, in the hotspot settings, under *Connected devices*;
+   - in a Pi terminal: `hostname -I` (the first address, e.g. `172.20.10.4`);
+   - in Windows (Command Prompt, not Ubuntu): `ping -4 raspberrypi.local`, using your Pi's host name if you changed it.
+
+   The address can change each time the Pi rejoins the hotspot, so check it again at the start of every session.
+4. **Log in from the laptop.** In the laptop terminal:
+
+   ```bash
+   ssh <user>@<pi-ip>          # <user> is the Pi's user name, e.g. pi
+   ```
+
+   The first time, type `yes` to trust the Pi, then the Pi's password. The prompt changes to something like `pi@raspberrypi:~ $`: this tab is now the **Pi terminal**. Type `exit` to leave. If you get `Connection refused`, turn SSH on from the Pi's desktop: `sudo raspi-config` → *Interface Options* → *SSH* → *Yes* (or `sudo systemctl enable --now ssh`).
+5. **Check the power and the clock** (Pi terminal):
+
+   ```bash
+   vcgencmd get_throttled      # must print throttled=0x0
+   timedatectl                 # must show "System clock synchronized: yes" (needs the hotspot's internet)
+   ```
 
 **A1. Get the code and the Python packages (Pi terminal)**
 
@@ -212,67 +303,122 @@ python3 -m venv --system-site-packages .venv                  # uses the camera 
 .venv/bin/python -c "import picamera2, cv2, numpy, paho.mqtt; print('edge packages OK')"
 ```
 
+The last line must print `edge packages OK`.
+
 **A2. Let the laptop reach the MQTT broker on the Pi (Pi terminal)**
+
+The broker (Mosquitto) runs on the Pi. By default it only accepts connections from the Pi itself; this allows the laptop too:
 
 ```bash
 printf 'listener 1883 0.0.0.0\nallow_anonymous true\n' | sudo tee /etc/mosquitto/conf.d/lan.conf
 sudo systemctl enable --now mosquitto
 sudo systemctl restart mosquitto
-hostname -I            # the first address is <pi-ip>: write it down
 ```
 
-`allow_anonymous` is for a local network only. Check from the **laptop terminal**: `mosquitto_pub -h <pi-ip> -t test -m hello` must return without an error.
-
-**A3. Wire and enable the AM2302 / DHT22 (Pi)**
-
-| Wire | Pi pin |
-|---|---|
-| Red (3.3 V) | pin 1 |
-| Black (GND) | pin 6 |
-| Yellow (data) | pin 7 (GPIO 4) |
-
-Keep the sensor on a short cable away from the Pi, so the board's heat does not raise the reading. Then, in the Pi terminal (the built-in `dht11` driver also reads the DHT22):
+`allow_anonymous` is for a private network such as your hotspot only. Check from the **laptop terminal**:
 
 ```bash
-echo 'dtoverlay=dht11,gpiopin=4' | sudo tee -a /boot/firmware/config.txt
-sudo reboot
+mosquitto_pub -h <pi-ip> -t test -m hello && echo "broker reachable"
 ```
 
-After the reboot:
+**A3. Turn on the DHT22 driver (Pi terminal)**
+
+Raspberry Pi OS has a built-in driver for this sensor family (`dht11`, which also reads the DHT22). It is turned on with one line in the Pi's boot settings file, `/boot/firmware/config.txt`.
+
+1. Check whether the line is already there:
+
+   ```bash
+   grep dht11 /boot/firmware/config.txt
+   ```
+
+   - It prints `dtoverlay=dht11,gpiopin=4`: already done, go to step 4.
+   - It prints nothing: go to step 2.
+   - `No such file or directory`: an older Raspberry Pi OS; use `/boot/config.txt` instead in the commands below.
+2. Add the line to the end of the file (run this **once**; `-a` adds without deleting anything; it asks for the Pi's password):
+
+   ```bash
+   echo 'dtoverlay=dht11,gpiopin=4' | sudo tee -a /boot/firmware/config.txt
+   tail -3 /boot/firmware/config.txt      # the last line must be dtoverlay=dht11,gpiopin=4
+   ```
+
+   Or by hand: `sudo nano /boot/firmware/config.txt`, arrow keys to the very bottom, type the line on a new line, **Ctrl+O**, **Enter** to save, **Ctrl+X** to exit.
+3. Restart the Pi:
+
+   ```bash
+   sudo reboot
+   ```
+
+   An SSH session drops. Wait about a minute and log in again (A0.4).
+4. Check the sensor:
+
+   ```bash
+   cd ~/iot-project && .venv/bin/python edge/env_test.py      # Ctrl+C to stop
+   ```
+
+   It prints `sensor found at ...`, then temperature and humidity every 3 s. Breathe on the sensor: the humidity rises within a few seconds.
+
+   - `Sensor driver not found`: the line is missing, the Pi was not restarted, or a wire is on the wrong pin (switch off and check 0.3).
+   - Found, but often no reading: a few misses are normal (the program retries); constant misses usually mean a loose data wire.
+
+   The meter readings still work without the sensor.
+
+**A4. Check the camera (Pi terminal)**
 
 ```bash
-cd ~/iot-project && .venv/bin/python edge/env_test.py      # Ctrl+C to stop
+rpicam-hello --list-cameras        # older OS: libcamera-hello --list-cameras
 ```
 
-Breathe on the sensor: the humidity should rise. If no sensor is found, the meter readings still work without it.
+It must list one camera (`ov5647`). `No cameras available` means the ribbon cable is loose or the wrong way round: switch off and redo 0.2.
 
-**A4. Point the camera at the meter and calibrate (Pi terminal + tablet)**
+**A5. Show the mock digital meter on the tablet**
 
-1. Open the mock digital meter on the tablet. The page is `mock_meter.html` in the repo; the easiest way is to serve it from the Pi. In the Pi terminal:
+The page is `mock_meter.html` in the repo. The easiest way to open it on the tablet is to let the Pi serve it:
+
+1. Pi terminal:
 
    ```bash
    cd ~/iot-project && nohup python3 -m http.server 8000 > /dev/null 2>&1 &
    ```
 
-   and on the tablet open `http://<pi-ip>:8000/mock_meter.html`. (Copying the file onto the tablet also works.)
-2. Mount the camera 20–30 cm from the tablet, tilted 10–15° so it does not see its own reflection, and fix it in place.
-3. Calibrate:
+2. On the tablet (on the hotspot), open the browser at `http://<pi-ip>:8000/mock_meter.html`.
+3. Below the meter are its controls. It starts in **LCD** style (the button offers *Switch to LED*). Choose the **Speed** (×60 for the tests) and set the **Load** slider (1,200 W for the tests). Tap **Full screen**, and **Hide controls** if you like, so the meter fills the screen. To get the controls back on a tablet, reload the page: it remembers the value, speed and load. (With a keyboard: **H** hides/shows the controls, **F** full screen, **Space** pause.)
+4. Turn off the tablet's auto-lock and set the brightness high: the meter only counts while its page is on screen.
+
+(Copying `mock_meter.html` onto the tablet and opening it there also works.)
+
+**A6. Mount the camera and calibrate (Pi terminal + tablet)**
+
+1. Fix the camera 20–30 cm in front of the tablet, tilted 10–15° to one side so it does not see its own reflection. Avoid lamps or windows reflecting in the tablet. Nothing should move after this.
+2. Calibrate:
 
    ```bash
    cd ~/iot-project/edge
-   source ../.venv/bin/activate
+   source ../.venv/bin/activate      # the prompt now starts with (.venv)
    python3 calibrate.py              # takes a photo and finds the digits
    ```
 
-4. Check `calibration_check.png`: the red outline must sit around the digits, and the strip at the bottom must show the number on the tablet. To view it on the laptop, in the **laptop terminal**: `scp <user>@<pi-ip>:~/iot-project/edge/calibration_check.png /mnt/c/Users/Public/` and open it from `C:\Users\Public`.
+3. Look at `calibration_check.png`: the red outline must sit around the digits, and the strip at the bottom must show the number on the tablet. To view it on the laptop, in the **laptop terminal**:
 
-If automatic calibration fails, run `python3 calibrate.py --manual <photo>` from the Pi desktop and click the 4 corners of the digit area. Optional checks: `python3 capture.py --count 5` takes test photos into `photos/`, and `python3 ocr_test.py photos/*.jpg` shows what the OCR reads in each (debug pictures in `debug/`).
+   ```bash
+   scp <user>@<pi-ip>:~/iot-project/edge/calibration_check.png /mnt/c/Users/Public/
+   ```
 
-Calibration is only a starting point: the agent re-finds the digits in every photo (`tracker.py`), so it follows small shifts, tilt and distance changes. Redo A4 only if the camera or tablet is moved a lot.
+   and open it in Windows from `C:\Users\Public`.
+
+If automatic calibration fails, run `python3 calibrate.py --manual <photo>` from the Pi's desktop and click the 4 corners of the digit area. Optional checks: `python3 capture.py --count 5` takes test photos into `photos/`, and `python3 ocr_test.py photos/*.jpg` shows what the OCR reads in each (debug pictures in `debug/`).
+
+Calibration is only a starting point: the agent re-finds the digits in every photo (`tracker.py`), so it follows small shifts. Redo A6 only if the camera or tablet is moved a lot.
 
 ### Part B: run the system (every session)
 
-**B1. Tablet.** Open the mock digital meter (A4 step 1; after a Pi reboot, start the `http.server` line again). Set the speed and load you want, e.g. **×60** and **1,200 W**. Keep the screen on.
+**B0. Power and network**
+
+1. Turn on the phone hotspot. Connect the laptop and the tablet to it.
+2. Plug in the Pi's power supply and wait about a minute.
+3. Find `<pi-ip>` (A0.3; it may have changed) and log in from the laptop: `ssh <user>@<pi-ip>`. This tab is the Pi terminal.
+4. Open a second laptop tab for the laptop terminal and `cd ~/iot-project`.
+
+**B1. Tablet.** Pi terminal: start the page server if the Pi was restarted (A5 step 1). Open `http://<pi-ip>:8000/mock_meter.html` on the tablet; check the speed and load (e.g. ×60, 1,200 W); keep the screen on.
 
 **B2. Pi terminal: start the edge agent.**
 
@@ -282,7 +428,7 @@ source ../.venv/bin/activate
 python3 meter_agent.py --host localhost
 ```
 
-Leave it running. Each round it prints `[edge] #12 01235.1 kWh  votes 4/5  conf 0.927` when a reading is published, or `[edge] skipped (...)` when the photos did not agree; and every 10 s `[env] 24.6 C  61.2 %RH ...` or `[env] no reading this time` for the sensor. The crop of the last published reading is saved as `latest_snapshot.jpg`.
+Leave it running. It first prints `[edge] camera ready, publishing to ...`. Then each round it prints `[edge] #12 01235.1 kWh  votes 4/5  conf 0.927` when a reading is published, or `[edge] skipped (...)` when the photos did not agree; and every 10 s `[env] 24.6 C  61.2 %RH ...` or `[env] no reading this time`. The crop of the last published reading is saved as `latest_snapshot.jpg`.
 
 **B3. Laptop terminal: start the backend, without the simulator.**
 
@@ -292,11 +438,15 @@ bash run.sh stop                                                  # make sure th
 TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend
 ```
 
-`TIME_SCALE` must equal the speed set on the tablet (×60 here), otherwise the power figure is off by that factor; use `TIME_SCALE=1` for a real meter.
+Replace `<pi-ip>` with the real address, e.g. `MQTT_URL=mqtt://172.20.10.4:1883`. `TIME_SCALE` must equal the speed set on the tablet (×60 here), otherwise the power figure is off by that factor; use `TIME_SCALE=1` for a real meter.
 
-**B4. Check.** Open http://localhost:3000 in the Windows browser. The `edge: online` pill is green, a new reading arrives every 5 s, and the big register shows the same number as the tablet. If not: `tail -20 logs/backend.log` on the laptop, and the agent's output on the Pi (Section 10).
+**B4. Check.** Open http://localhost:3000 in Chrome on the laptop. The `edge: online` pill is green, a new reading arrives every 5 s, and the big register shows the same number as the tablet. If not:
 
-**To stop:** Ctrl+C in the Pi terminal; `bash run.sh stop` in the laptop terminal. Press **Space** on the tablet to pause the mock meter while the backend is off, so the next reading is not rejected as a jump.
+- laptop terminal: `tail -20 logs/backend.log` (it must say it connected to MQTT);
+- Pi terminal: is the agent printing `[edge] #...` lines?
+- Section 10 lists common problems.
+
+**To stop:** Ctrl+C in the Pi terminal (stops the agent); `bash run.sh stop` in the laptop terminal (stops the backend). Pause the mock meter while the backend is off (tap **Pause**, or **Space** on a keyboard), so the next reading is not rejected as a jump. Shut the Pi down with `sudo shutdown now` and wait for the green light to stop blinking before unplugging it.
 
 ### Agent options and start on boot
 
@@ -331,14 +481,15 @@ These three tests check what the simulator cannot: that the real camera reads co
 
 ### 7.0 Before any test (15 min)
 
-1. **Clocks.** **Pi:** `timedatectl` must show `System clock synchronized: yes`. **Laptop:** in Windows, Settings → Time & language → Date & time → *Sync now* (WSL2 uses the Windows clock). The tests compare Pi timestamps with laptop times.
-2. **Tablet.** Turn off auto-lock and set brightness to full: the mock digital meter only counts while its page is visible. Open `mock_meter.html`, choose **LCD** style, **Speed ×60**, **Load 1,200 W**. Do not press *Power spike* or *Glitch* during the tests. At ×60 and 1,200 W the register rises 0.1 kWh every 5 s.
-3. **Agent off.** **Pi:** stop the service if it is running (`sudo systemctl stop meter-agent`). For the tests you start the agent by hand, so its log is saved, and the camera must be free for the next step.
-4. **Camera.** Fixed mount, no direct light on the tablet. **Pi:** `cd ~/iot-project/edge && source ../.venv/bin/activate && python3 calibrate.py`, then check `calibration_check.png` (A4).
-5. **Sensor.** **Pi:** `python3 env_test.py` gives sensible values; stop it with Ctrl+C.
-6. **Backend (B3).** **Laptop:** `bash run.sh stop`, then `TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend`. Open http://localhost:3000; `edge: online` turns green once the agent runs.
-7. **Budget.** On the dashboard, set the budget limit high (e.g. 1000 kWh) so no alarm fires during Tests A and B.
-8. **Clean start.** **Laptop:** clear old meter readings so no rollback rejection carries over:
+1. **Power and network (B0).** Hotspot on; laptop, tablet and Pi on it; Pi powered; you are logged in to the Pi (`ssh <user>@<pi-ip>`) in one tab and have a laptop tab in `~/iot-project`.
+2. **Clocks.** **Pi:** `timedatectl` must show `System clock synchronized: yes`. **Laptop:** in Windows, Settings → Time & language → Date & time → *Sync now* (WSL2 uses the Windows clock). The tests compare Pi timestamps with laptop times.
+3. **Tablet (A5).** Open `http://<pi-ip>:8000/mock_meter.html` (start the page server on the Pi first if the Pi was restarted). Choose **LCD** style, **Speed ×60**, **Load 1,200 W**. Leave the controls visible below the meter, so you can tap **Pause** later. Auto-lock off, brightness high: the meter only counts while its page is on screen. Do not tap *Power spike* or *Glitch* during the tests. At ×60 and 1,200 W the register rises 0.1 kWh every 5 s.
+4. **Agent off.** **Pi:** stop the service if it is running (`sudo systemctl stop meter-agent`). For the tests you start the agent by hand, so its log is saved, and the camera must be free for the next step.
+5. **Camera.** Fixed mount, no direct light on the tablet. **Pi:** `cd ~/iot-project/edge && source ../.venv/bin/activate && python3 calibrate.py`, then check `calibration_check.png` (A6).
+6. **Sensor.** **Pi:** `python3 env_test.py` gives sensible values; stop it with Ctrl+C.
+7. **Backend (B3).** **Laptop:** `bash run.sh stop`, then `TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend`. Open http://localhost:3000; `edge: online` turns green once the agent runs.
+8. **Budget.** On the dashboard, set the budget limit high (e.g. 1000 kWh) so no alarm fires during Tests A and B.
+9. **Clean start.** **Laptop:** clear old meter readings so no rollback rejection carries over:
 
    ```bash
    PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
@@ -361,7 +512,7 @@ These three tests check what the simulator cannot: that the real camera reads co
 
    Set a 60-minute timer and leave everything alone. Don't touch the tablet or the camera.
 
-2. After 60 minutes, press **Space** on the tablet to pause the mock meter and write down its value. Wait for the next reading (5 s) and write down the value on the dashboard. They must be equal. Then stop the agent with Ctrl+C and note the end time with `date '+%F %T%z'`.
+2. After 60 minutes, tap **Pause** on the tablet (or **Space** on a keyboard) and write down the meter's value. Wait for the next reading (5 s) and write down the value on the dashboard. They must be equal. Then stop the agent with Ctrl+C and note the end time with `date '+%F %T%z'`.
 
 3. **Pi:** count rounds and sensor reads from the log:
 
@@ -384,14 +535,14 @@ These three tests check what the simulator cannot: that the real camera reads co
 
    It prints:
 
-   | Block | What to read from it |
+   | Query | What to read from it |
    |---|---|
-   | A1 | Valid readings and rejections by reason |
-   | A2 | ΔkWh between valid readings: mostly 0.1; 0.2 or 0.3 after skipped rounds |
-   | A3 | **Wrong-value check.** At a fixed load the register is a straight line in time. Any valid reading more than 0.15 kWh off the fitted line is *suspect*. `fitted_load_w` should be close to 1,200 W |
-   | A4 | The suspect readings, if any. Check each one (e.g. against a video of the tablet); a confirmed one is a wrong value |
-   | A5 | Meter readings linked to a temperature/humidity reading |
-   | A6 | Temperature/humidity messages stored, valid and rejected, with the mean values |
+   | Q1 | Valid readings and rejections by reason |
+   | Q2 | ΔkWh between valid readings: mostly 0.1; 0.2 or 0.3 after skipped rounds |
+   | Q3 | **Wrong-value check.** At a fixed load the register is a straight line in time. Any valid reading more than 0.15 kWh off the fitted line is *suspect*. `fitted_load_w` should be close to 1,200 W |
+   | Q4 | The suspect readings, if any. Check each one (e.g. against a video of the tablet); a confirmed one is a wrong value |
+   | Q5 | Meter readings linked to a temperature/humidity reading |
+   | Q6 | Temperature/humidity messages stored, valid and rejected, with the mean values |
 
    The line check catches any wrong digit except a last-digit error of exactly ±0.1 kWh; the final-register check in step 2 and the 5-photo vote cover that case.
 
@@ -403,10 +554,10 @@ These three tests check what the simulator cannot: that the real camera reads co
 |---|---|
 | Rounds published / skipped (published %) | |
 | Valid readings / rejected (by reason) | |
-| Suspect readings (A3) / confirmed wrong values | |
+| Suspect readings (Q3) / confirmed wrong values | |
 | Final register: tablet vs dashboard | |
 | Sensor reads OK / failed (OK %) | |
-| Meter readings linked to the air (A5) | |
+| Meter readings linked to the air (Q5) | |
 
 ### 7.2 Test B: end-to-end delay (30 min)
 
@@ -416,7 +567,7 @@ These three tests check what the simulator cannot: that the real camera reads co
 
 **Steps**
 
-1. **Pi:** start the agent again: `python3 meter_agent.py --host localhost`. Resume the mock meter (Space) at ×60, 1,200 W. Leave the agent running through Test C.
+1. **Pi:** start the agent again: `python3 meter_agent.py --host localhost`. Resume the mock meter (tap **Pause** again) at ×60, 1,200 W. Leave the agent running through Test C.
 2. Put the tablet and the laptop side by side so both displays are in one camera frame. Set the dashboard's chart span to 15 min; the large register at the top is what you time.
 3. Film both screens with a phone for about 2 minutes (30 fps or more; landscape).
 4. On a laptop, step through the video frame by frame (for example VLC: press **E** to step one frame). For each of 10 changes of the tablet's last digit, write down:
@@ -653,9 +804,15 @@ npx tailwindcss@3.4.16 -o backend/public/vendor/tailwind.css --content backend/p
 
 ## 10. Day to day and troubleshooting
 
-- **The Pi's address changed.** It can change when it rejoins Wi-Fi. Check it with `hostname -I` and use the new one in `MQTT_URL` and `ssh`.
+- **The Pi's address changed.** It can change each time the Pi rejoins the hotspot. Find it again (A0.3) and use the new one in `ssh` and `MQTT_URL`. On `ssh`, a warning that the *host identification has changed* after a reinstall is cleared with `ssh-keygen -R <pi-ip>`.
+- **`ssh` times out or the laptop cannot reach the Pi.** Laptop and Pi must be on the same hotspot (not the campus Wi-Fi). Check on the phone that both are listed as connected. `Connection refused` means SSH is off on the Pi (A0.4).
+- **`sudo` asks for a password you don't know.** On the laptop it is the Ubuntu password (reset it as in 4.1). On the Pi it is the password set in Raspberry Pi Imager.
+- **The Pi restarts, freezes, or `vcgencmd get_throttled` is not `0x0`.** Not enough power: use the official 5 V 3 A supply, not a laptop USB port.
+- **`No cameras available`.** The ribbon cable is loose or the wrong way round; switch off and redo 0.2.
+- **`ModuleNotFoundError` (e.g. `paho` or `cv2`) on the Pi.** The Python environment is not active: `cd ~/iot-project/edge && source ../.venv/bin/activate` (A1).
+- **The backend log says it cannot connect to MQTT.** Check `MQTT_URL` has the current `<pi-ip>`, the broker accepts the laptop (A2), and the Pi is on.
 - **The camera is busy.** Only one program can use it. Stop the agent (or `sudo systemctl stop meter-agent`) before `capture.py`, `calibrate.py` or `ocr_test.py`.
-- **Every reading is rejected as *register rollback* or *implausible jump*.** The register on the meter went backwards or jumped compared with the last stored value. With the mock meter this happens if the page is reset, or kept running while the backend is off; with the simulator, after a restart. Pause the mock meter (Space) when you stop the backend, or clear the old readings (energy totals restart from 0; temperature/humidity data is kept):
+- **Every reading is rejected as *register rollback* or *implausible jump*.** The register on the meter went backwards or jumped compared with the last stored value. With the mock meter this happens if the page is reset, or kept running while the backend is off; with the simulator, after a restart. Pause the mock meter (tap **Pause**) when you stop the backend, or clear the old readings (energy totals restart from 0; temperature/humidity data is kept):
 
   ```bash
   PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
@@ -664,7 +821,7 @@ npx tailwindcss@3.4.16 -o backend/public/vendor/tailwind.css --content backend/p
 - **Readings jump about or appear twice.** The simulator and the Pi are both publishing to `MTR-01`. Run `bash run.sh stop` and start only the backend.
 - **The power figure is 60× too high or too low.** `TIME_SCALE` on the backend does not match the mock meter's speed.
 - **Many skipped rounds.** Check `latest_snapshot.jpg` and the debug pictures from `ocr_test.py`: glare, a dim tablet, or a moved camera. Re-run `calibrate.py`; for an LED display try `--exposure 20000`.
-- **No temperature/humidity.** Run `python3 edge/env_test.py`; it says what to check (overlay line, reboot, wiring).
+- **No temperature/humidity.** Run `cd ~/iot-project && .venv/bin/python edge/env_test.py` on the Pi; it says what to check (the line in `config.txt`, a restart, the wiring). See A3.
 
 ## 11. Known limits and future work
 
