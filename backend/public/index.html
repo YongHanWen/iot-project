@@ -39,6 +39,11 @@
   input { background: var(--bg); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 4px 8px; }
   .chart-box { position: relative; height: 220px; }
   .env-num { font-variant-numeric: tabular-nums; }
+  .justify-end { justify-content: flex-end; }   /* not in the prebuilt vendor/tailwind.css */
+  .is-stale .env-num, .is-stale #envFlags { opacity: .45; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .seg button { padding: 3px 10px; font-size: 12px; color: var(--text-2); }
+  .seg button[aria-pressed="true"] { background: var(--series); color: #fff; }
   .flag-dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; margin-right: 6px; vertical-align: middle; }
 </style>
 </head>
@@ -92,6 +97,13 @@
     </div>
   </section>
 
+  <div class="flex items-center justify-end gap-2 text-sm">
+    <span class="tm text-xs">All charts show the last</span>
+    <span class="seg" id="spanSel" role="group" aria-label="Chart time span">
+      <button data-min="15" aria-pressed="true">15 min</button><button data-min="60" aria-pressed="false">1 h</button><button data-min="1440" aria-pressed="false">24 h</button>
+    </span>
+  </div>
+
   <section class="grid gap-4 md:grid-cols-2">
     <div class="card p-4"><h2 class="text-sm t2 mb-2">Cumulative register (kWh)</h2><div class="chart-box"><canvas id="cKwh"></canvas></div></div>
     <div class="card p-4"><h2 class="text-sm t2 mb-2">Energy per reading (Δ kWh)</h2><div class="chart-box"><canvas id="cDelta"></canvas></div></div>
@@ -100,7 +112,7 @@
 
 
   <section class="grid gap-4 md:grid-cols-3">
-    <div class="card p-4">
+    <div class="card p-4" id="envCard">
       <div class="flex items-baseline justify-between">
         <h2 class="text-sm t2">Environment at the meter · AM2302</h2>
         <span id="envMeta" class="text-xs tm">no data yet</span>
@@ -112,6 +124,7 @@
       </div>
       <div id="envState" class="mt-3 text-sm font-medium">–</div>
       <ul id="envFlags" class="mt-1 text-sm space-y-1"></ul>
+      <div id="envRejected" class="mt-2 text-xs tm"></div>
       <details class="mt-3 text-sm">
         <summary class="tm text-xs cursor-pointer select-none">Thresholds</summary>
         <form id="envForm" class="mt-2 grid grid-cols-2 gap-2">
@@ -144,7 +157,7 @@
     </div>
     <div class="overflow-x-auto mt-2">
       <table class="text-sm w-full">
-        <thead class="tm text-xs text-left"><tr><th>Time</th><th>OCR text</th><th class="text-right">Δ kWh</th><th class="text-right">Power W</th><th class="text-right">Conf.</th><th class="text-right">Air</th><th>Status</th></tr></thead>
+        <thead class="tm text-xs text-left"><tr><th>Time</th><th>OCR text</th><th class="text-right">Δ kWh</th><th class="text-right">Power W</th><th class="text-right">Conf.</th><th class="text-right">Temp °C</th><th class="text-right">RH %</th><th class="text-right">Dew margin °C</th><th>Status</th></tr></thead>
         <tbody id="rows"></tbody>
       </table>
     </div>
@@ -152,7 +165,6 @@
 </div>
 
 <script>
-const MAX_POINTS = 120;
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const STATUS = {
   ok:       { c: '--good',     icon: '✓', label: 'Within budget' },
@@ -160,45 +172,80 @@ const STATUS = {
   exceeded: { c: '--critical', icon: '⛔', label: 'Budget exceeded' },
 };
 const fmtTime = (t) => new Date(t).toLocaleTimeString();
+const fmtAxis = (ms, spanMin) => new Date(ms).toLocaleTimeString([], spanMin > 60
+  ? { hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const $ = (id) => document.getElementById(id);
+const fix = (v, d) => (v === null || v === undefined ? '–' : Number(v).toFixed(d));
+
+// ---------- shared time span: every chart shows the same window, with the same x-axis ----------
+let spanMin = 15;
+try { spanMin = Number(localStorage.getItem('spanMin')) || 15; } catch (_) {}
+const Y_AXIS_WIDTH = 56;   // fixed width so the plot areas line up vertically across charts
 
 Chart.defaults.font.family = 'ui-sans-serif, system-ui, sans-serif';
 Chart.defaults.color = css('--text-2');
-function mkChart(id, type, opts = {}) {
-  const series = css('--series');
+// sets: [{label, color, dash?, fill?}] ; type 'line' | 'bar'
+function mkTimeChart(id, type, sets, unit, opts = {}) {
   return new Chart($(id), {
     type,
-    data: { labels: [], datasets: [{
-      data: [], borderColor: series, backgroundColor: type === 'bar' ? series : series + '22',
-      borderWidth: 2, pointRadius: 0, pointHoverRadius: 5, tension: .25, fill: type !== 'bar' && opts.fill,
+    data: { datasets: sets.map((d) => ({
+      label: d.label, data: [], borderColor: d.color,
+      backgroundColor: type === 'bar' ? d.color : d.color + '22', borderDash: d.dash || [],
+      borderWidth: 2, pointRadius: 0, pointHoverRadius: 5, tension: .25, fill: type !== 'bar' && !!d.fill,
       borderRadius: type === 'bar' ? { topLeft: 4, topRight: 4 } : 0, borderSkipped: 'bottom', maxBarThickness: 14,
-    }]},
+      parsing: false,
+    })) },
     options: {
-      animation: false, maintainAspectRatio: false,
-      interaction: { mode: 'index', intersect: false },
-      plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => ` ${c.formattedValue} ${opts.unit}` } } },
+      animation: false, maintainAspectRatio: false, normalized: true,
+      interaction: { mode: 'nearest', axis: 'x', intersect: false },
+      plugins: {
+        legend: { display: sets.length > 1, position: 'top', align: 'end', labels: { boxWidth: 12, boxHeight: 2, color: css('--text-2') } },
+        tooltip: { callbacks: {
+          title: (items) => items.length ? fmtTime(items[0].parsed.x) : '',
+          label: (c) => ` ${sets.length > 1 ? c.dataset.label + ': ' : ''}${c.formattedValue} ${unit}` } },
+        decimation: { enabled: type === 'line', algorithm: 'lttb', samples: 600 },
+      },
       scales: {
-        x: { grid: { display: false }, ticks: { maxTicksLimit: 6, color: css('--muted') } },
-        y: { grid: { color: css('--grid') }, border: { display: false }, ticks: { color: css('--muted') }, beginAtZero: opts.zero },
+        x: { type: 'linear', grid: { display: false },
+             ticks: { maxTicksLimit: 7, color: css('--muted'), callback: (v) => fmtAxis(v, spanMin) } },
+        y: { grid: { color: css('--grid') }, border: { display: false }, ticks: { color: css('--muted') },
+             beginAtZero: !!opts.zero, afterFit: (sc) => { sc.width = Y_AXIS_WIDTH; } },
       },
     },
   });
 }
 const charts = {
-  kwh:   mkChart('cKwh', 'line', { unit: 'kWh', fill: true }),
-  delta: mkChart('cDelta', 'bar', { unit: 'kWh', zero: true }),
-  power: mkChart('cPower', 'line', { unit: 'W', zero: true }),
+  kwh:   mkTimeChart('cKwh', 'line', [{ label: 'Register', color: css('--series'), fill: true }], 'kWh'),
+  delta: mkTimeChart('cDelta', 'bar', [{ label: 'Δ', color: css('--series') }], 'kWh', { zero: true }),
+  power: mkTimeChart('cPower', 'line', [{ label: 'Load', color: css('--series') }], 'W', { zero: true }),
+  temp:  mkTimeChart('cTemp', 'line', [
+           { label: 'Temperature', color: css('--series') },
+           { label: 'Dew point', color: css('--muted'), dash: [5, 4] }], '°C'),
+  rh:    mkTimeChart('cRh', 'line', [{ label: 'Humidity', color: css('--series'), fill: true }], '%RH'),
 };
-
-let nValid = 0, nRej = 0;
-function push(chart, label, v) {
-  chart.data.labels.push(label); chart.data.datasets[0].data.push(v);
-  if (chart.data.labels.length > MAX_POINTS) { chart.data.labels.shift(); chart.data.datasets[0].data.shift(); }
+const allCharts = Object.values(charts);
+function addPoint(chart, ms, values) {
+  values.forEach((v, i) => { if (v !== null && v !== undefined) chart.data.datasets[i].data.push({ x: ms, y: v }); });
 }
+function clearCharts() { allCharts.forEach((c) => c.data.datasets.forEach((d) => { d.data = []; })); }
+function redraw() {
+  const max = Date.now(), min = max - spanMin * 60000;
+  for (const c of allCharts) {
+    c.data.datasets.forEach((d) => { while (d.data.length && d.data[0].x < min - 60000) d.data.shift(); });
+    c.options.scales.x.min = min; c.options.scales.x.max = max;
+    c.update('none');
+  }
+}
+setInterval(redraw, 5000);   // keep the window moving even when no data arrives
 
-function addReading(r, redraw = true) {
+// ---------- meter readings ----------
+let nValid = 0, nRej = 0;
+function count(r) {
   r.is_valid ? nValid++ : nRej++;
   $('nValid').textContent = nValid; $('nRej').textContent = nRej;
+}
+function addRow(r, counted = false) {
+  if (!counted) count(r);
   const tr = document.createElement('tr');
   const st = r.is_valid
     ? `<span style="color:var(--good)">✓</span> valid`
@@ -206,22 +253,27 @@ function addReading(r, redraw = true) {
   tr.innerHTML = `<td class="tm">${fmtTime(r.ts)}</td><td class="font-mono">${r.raw_text ?? '–'}</td>
     <td class="text-right">${r.delta_kwh ?? '–'}</td><td class="text-right">${r.power_w ?? '–'}</td>
     <td class="text-right">${r.confidence?.toFixed(2) ?? '–'}</td>
-    <td class="text-right tm">${r.env_temp_c != null ? `${r.env_temp_c.toFixed(1)} °C · ${r.env_rh.toFixed(0)} %` : '–'}</td><td>${st}</td>`;
+    <td class="text-right">${fix(r.env_temp_c, 1)}</td><td class="text-right">${fix(r.env_rh, 1)}</td>
+    <td class="text-right">${fix(r.env_temp_c != null && r.env_dew_point_c != null ? r.env_temp_c - r.env_dew_point_c : null, 1)}</td><td>${st}</td>`;
   $('rows').prepend(tr);
   while ($('rows').children.length > 25) $('rows').lastChild.remove();
-
+}
+function addReading(r, live = true) {
+  addRow(r);
+  plotReading(r, live);
+}
+function plotReading(r, live = true) {
   if (!r.is_valid) return;
-  const t = fmtTime(r.ts);
-  push(charts.kwh, t, r.kwh);
-  if (r.delta_kwh !== null) push(charts.delta, t, r.delta_kwh);
-  if (r.power_w !== null) push(charts.power, t, r.power_w);
-  if (redraw) Object.values(charts).forEach((c) => c.update('none'));
-
+  const ms = new Date(r.ts).getTime();
+  addPoint(charts.kwh, ms, [r.kwh]);
+  addPoint(charts.delta, ms, [r.delta_kwh]);
+  addPoint(charts.power, ms, [r.power_w]);
+  if (live) redraw();
   $('lcd').textContent = r.kwh.toFixed(1).padStart(7, '0');
   $('delta').textContent = r.delta_kwh !== null ? `+${r.delta_kwh.toFixed(3)} kWh` : '–';
   $('power').textContent = r.power_w !== null ? `${Math.round(r.power_w).toLocaleString()} W` : '–';
   $('conf').textContent = `${(r.confidence * 100).toFixed(1)}%`;
-  $('meta').textContent = `updated ${t}`;
+  $('meta').textContent = `updated ${fmtTime(r.ts)}`;
 }
 
 function setBudget(b) {
@@ -235,7 +287,7 @@ function setBudget(b) {
   $('fill').style.background = css(s.c);
   $('state').innerHTML = `<span style="color:var(${s.c})">${s.icon}</span> ${s.label}`;
   $('overage').textContent = b.overage_kwh > 0 ? `Over by ${b.overage_kwh.toFixed(3)} kWh` : `${(b.limit_kwh - b.used_kwh).toFixed(3)} kWh remaining · warn at ${b.warn_pct}%`;
-  if (document.activeElement.tagName !== 'INPUT') { $('inLimit').value = b.limit_kwh; $('inWarn').value = b.warn_pct; }
+  if (!$('budgetForm').contains(document.activeElement)) { $('inLimit').value = b.limit_kwh; $('inWarn').value = b.warn_pct; }
 
   const banner = $('banner');
   if (b.state === 'ok') { banner.classList.add('hidden'); return; }
@@ -246,110 +298,66 @@ function setBudget(b) {
     ${b.used_kwh.toFixed(2)} of ${b.limit_kwh} kWh (${b.pct}%) this ${b.period === 'daily' ? 'day' : 'month'}${b.overage_kwh > 0 ? ` — overage ${b.overage_kwh.toFixed(2)} kWh` : ''}.</span>`;
 }
 
-async function loadInitial() {
-  const [hist, budget] = await Promise.all([
-    fetch('/api/readings/MTR-01?limit=' + MAX_POINTS).then((r) => r.json()),
-    fetch('/api/budget/MTR-01').then((r) => r.json()),
-  ]);
-  hist.forEach((r) => addReading(r, false));
-  Object.values(charts).forEach((c) => c.update('none'));
-  setBudget(budget);
-}
-
-const socket = io();
-const setConn = (ok) => { $('conn').textContent = ok ? 'dashboard: live' : 'dashboard: disconnected'; $('conn').style.borderColor = css(ok ? '--good' : '--critical'); };
-socket.on('connect', () => setConn(true));
-socket.on('disconnect', () => setConn(false));
-socket.on('reading', ({ reading, budget }) => { if (reading.meter_id === 'MTR-01') { addReading(reading); setBudget(budget); } });
-socket.on('budget', ({ budget }) => setBudget(budget));
-socket.on('edge_status', ({ status }) => {
-  $('edge').textContent = `edge: ${status}`;
-  $('edge').style.borderColor = css(status === 'online' ? '--good' : '--critical');
-});
-
-$('budgetForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const res = await fetch('/api/budget/MTR-01', {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ limit_kwh: +$('inLimit').value, warn_pct: +$('inWarn').value, period: 'daily' }),
-  });
-  if (res.ok) { document.activeElement.blur(); setBudget(await res.json()); }
-});
-
-loadInitial();
-
-// ---------- environment (temperature / humidity) ----------
+// ---------- environment ----------
 const ENV_LEVEL = {
   warning: { c: '--warning',  icon: '⚠', label: 'warning' },
   alarm:   { c: '--critical', icon: '⛔', label: 'alarm' },
 };
-function mkEnvChart(id, sets, unit) {
-  return new Chart($(id), {
-    type: 'line',
-    data: { labels: [], datasets: sets.map((d) => ({
-      label: d.label, data: [], borderColor: d.color, backgroundColor: d.color + '22', borderDash: d.dash || [],
-      borderWidth: 2, pointRadius: 0, pointHoverRadius: 5, tension: .25, fill: !!d.fill,
-    })) },
-    options: {
-      animation: false, maintainAspectRatio: false,
-      interaction: { mode: 'index', intersect: false },
-      plugins: {
-        legend: { display: sets.length > 1, position: 'top', align: 'end', labels: { boxWidth: 12, boxHeight: 2, color: css('--text-2') } },
-        tooltip: { callbacks: { label: (c) => ` ${c.dataset.label}: ${c.formattedValue} ${unit}` } },
-      },
-      scales: {
-        x: { grid: { display: false }, ticks: { maxTicksLimit: 6, color: css('--muted') } },
-        y: { grid: { color: css('--grid') }, border: { display: false }, ticks: { color: css('--muted') } },
-      },
-    },
-  });
-}
-const envCharts = {
-  temp: mkEnvChart('cTemp', [
-    { label: 'Temperature', color: css('--series') },
-    { label: 'Dew point', color: css('--muted'), dash: [5, 4] },
-  ], '°C'),
-  rh: mkEnvChart('cRh', [{ label: 'Humidity', color: css('--series'), fill: true }], '%RH'),
-};
-function pushEnv(chart, label, values) {
-  chart.data.labels.push(label);
-  values.forEach((v, i) => chart.data.datasets[i].data.push(v));
-  if (chart.data.labels.length > MAX_POINTS) { chart.data.labels.shift(); chart.data.datasets.forEach((d) => d.data.shift()); }
-}
-function addEnv(r, redraw = true) {
-  const t = fmtTime(r.ts);
-  pushEnv(envCharts.temp, t, [r.temp_c, r.dew_point_c]);
-  pushEnv(envCharts.rh, t, [r.rh]);
-  if (redraw) Object.values(envCharts).forEach((c) => c.update('none'));
+let envFlags = [], envStale = false, envLastSeen = null;
+function addEnv(r, live = true) {
+  addPoint(charts.temp, new Date(r.ts).getTime(), [r.temp_c, r.dew_point_c]);
+  addPoint(charts.rh, new Date(r.ts).getTime(), [r.rh]);
+  if (live) redraw();
   $('envT').textContent = r.temp_c.toFixed(1);
   $('envH').textContent = r.rh.toFixed(1);
-  $('envD').textContent = r.dew_point_c?.toFixed(1) ?? '–';
-  $('envMeta').textContent = `updated ${t}`;
+  $('envD').textContent = fix(r.dew_point_c, 1);
+  envLastSeen = r.ts;
+  setEnvStale(false);
 }
-let envFlagSig = null;
+function setEnvStale(stale, lastSeen) {
+  envStale = stale;
+  if (lastSeen) envLastSeen = lastSeen;
+  $('envCard').classList.toggle('is-stale', stale);
+  $('envMeta').textContent = stale
+    ? `No data · last seen ${envLastSeen ? fmtTime(envLastSeen) : '–'}`
+    : envLastSeen ? `updated ${fmtTime(envLastSeen)}` : 'no data yet';
+  $('envMeta').style.color = stale ? css('--critical') : '';
+  renderEnvFlags();
+}
 function setEnvFlags(flags) {
+  envFlags = flags;
+  renderEnvFlags();
+  const sig = flags.map((f) => f.flag + f.level).join();
+  if (sig !== setEnvFlags.sig) { setEnvFlags.sig = sig; loadEnvEvents(); }
+}
+function renderEnvFlags() {
+  const flags = envFlags;
   const worst = flags.some((f) => f.level === 'alarm') ? 'alarm' : flags.length ? 'warning' : null;
-  if (!worst) {
-    $('envState').innerHTML = `<span style="color:var(--good)">✓</span> Normal conditions`;
-  } else {
+  if (!worst) $('envState').innerHTML = envStale ? 'No current data' : `<span style="color:var(--good)">✓</span> Normal conditions`;
+  else {
     const L = ENV_LEVEL[worst];
     $('envState').innerHTML = `<span style="color:var(${L.c})">${L.icon}</span> ${flags.length} active flag${flags.length > 1 ? 's' : ''}`;
   }
-  $('envFlags').innerHTML = flags.map((f) => `<li><span class="flag-dot" style="background:var(${ENV_LEVEL[f.level].c})"></span>
-    <b>${f.icon} ${f.title}</b> <span class="t2">· ${f.message}</span></li>`).join('');
+  // While stale, flags based on readings are the last known state, not current values
+  $('envFlags').innerHTML = flags.map((f) => {
+    const old = envStale && f.flag !== 'sensor_offline';
+    return `<li style="${old ? 'opacity:.45' : ''}"><span class="flag-dot" style="background:var(${ENV_LEVEL[f.level].c})"></span>
+      <b>${f.icon} ${f.title}</b> <span class="t2">· ${f.message}${old ? ' (last known)' : ''}</span></li>`;
+  }).join('');
 
   const banner = $('envBanner');
-  if (!worst) banner.classList.add('hidden');
-  else {
-    const L = ENV_LEVEL[worst];
-    banner.classList.remove('hidden');
-    banner.style.background = css(L.c);
-    banner.style.color = '#0b0b0b';
-    banner.innerHTML = `<span class="text-xl">${L.icon}</span><span><b>Environment ${L.label}:</b> ` +
-      flags.map((f) => `${f.title}: ${f.message}`).join(' · ') + '</span>';
-  }
-  const sig = flags.map((f) => f.flag + f.level).join();
-  if (sig !== envFlagSig) { envFlagSig = sig; loadEnvEvents(); }
+  if (!worst) { banner.classList.add('hidden'); return; }
+  const L = ENV_LEVEL[worst];
+  banner.classList.remove('hidden');
+  banner.style.background = css(L.c);
+  banner.style.color = '#0b0b0b';
+  banner.innerHTML = `<span class="text-xl">${L.icon}</span><span><b>Environment ${L.label}:</b> ` +
+    flags.map((f) => `${f.title}: ${f.message}`).join(' · ') + '</span>';
+}
+function setEnvRejected(list) {
+  if (!list || !list.length) { $('envRejected').textContent = ''; return; }
+  const r = list[0];
+  $('envRejected').textContent = `Rejected sensor messages: ${list.length >= 10 ? '10+' : list.length} recently · last ${fmtTime(r.ts)}: ${r.reject_reason}`;
 }
 function setEnvLimits(L) {
   if (!L || $('envForm').contains(document.activeElement)) return;
@@ -363,13 +371,67 @@ async function loadEnvEvents() {
       <div class="text-xs t2 ml-4">${fmtTime(e.raised_at)} → ${e.cleared_at ? fmtTime(e.cleared_at) : '<b>still active</b>'} · ${e.message}</div>
     </li>`).join('') : '<li class="tm">No events yet</li>';
 }
-async function loadEnv() {
-  const d = await fetch('/api/env/MTR-01?limit=' + MAX_POINTS).then((r) => r.json());
-  d.readings.forEach((r) => addEnv(r, false));
-  Object.values(envCharts).forEach((c) => c.update('none'));
-  setEnvFlags(d.flags);
-  setEnvLimits(d.limits);
+
+// ---------- loading (history for the selected span) ----------
+let recentRejected = [];
+async function loadAll() {
+  const [hist, budget, envData] = await Promise.all([
+    fetch(`/api/readings/MTR-01?minutes=${spanMin}`).then((r) => r.json()),
+    fetch('/api/budget/MTR-01').then((r) => r.json()),
+    fetch(`/api/env/MTR-01?minutes=${spanMin}`).then((r) => r.json()),
+  ]);
+  clearCharts();
+  nValid = 0; nRej = 0; $('rows').innerHTML = '';
+  // table: the last 25 readings (from the span, or the latest 25 if the span is empty); counters: the span
+  const tableRows = hist.length ? hist.slice(-25) : await fetch('/api/readings/MTR-01?limit=25').then((r) => r.json());
+  (hist.length ? hist : tableRows).forEach(count);
+  hist.forEach((r) => plotReading(r, false));
+  tableRows.forEach((r) => addRow(r, true));
+  envData.readings.forEach((r) => addEnv(r, false));
+  if (!envData.readings.length && envData.last_seen) envLastSeen = envData.last_seen;
+  setEnvStale(envData.stale, envData.last_seen);
+  setEnvFlags(envData.flags);
+  setEnvLimits(envData.limits);
+  recentRejected = envData.rejected; setEnvRejected(recentRejected);
+  setBudget(budget);
+  redraw();
 }
+function setSpan(min) {
+  spanMin = min;
+  try { localStorage.setItem('spanMin', String(min)); } catch (_) {}
+  for (const b of $('spanSel').querySelectorAll('button')) b.setAttribute('aria-pressed', String(Number(b.dataset.min) === min));
+  loadAll();
+}
+$('spanSel').addEventListener('click', (e) => { const m = Number(e.target.dataset?.min); if (m) setSpan(m); });
+
+// ---------- live updates ----------
+const socket = io();
+const setConn = (ok) => { $('conn').textContent = ok ? 'dashboard: live' : 'dashboard: disconnected'; $('conn').style.borderColor = css(ok ? '--good' : '--critical'); };
+socket.on('connect', () => setConn(true));
+socket.on('disconnect', () => setConn(false));
+socket.on('reading', ({ reading, budget }) => { if (reading.meter_id === 'MTR-01') { addReading(reading); setBudget(budget); } });
+socket.on('budget', ({ budget }) => setBudget(budget));
+socket.on('edge_status', ({ status }) => {
+  $('edge').textContent = `edge: ${status}`;
+  $('edge').style.borderColor = css(status === 'online' ? '--good' : '--critical');
+});
+socket.on('env', ({ reading, flags }) => { if (reading.meter_id === 'MTR-01') { addEnv(reading); setEnvFlags(flags); } });
+socket.on('env_flags', ({ meter_id, flags }) => { if (meter_id === 'MTR-01') setEnvFlags(flags); });
+socket.on('env_limits', ({ meter_id, limits }) => { if (meter_id === 'MTR-01') setEnvLimits(limits); });
+socket.on('env_stale', ({ meter_id, stale, last_seen }) => { if (meter_id === 'MTR-01') setEnvStale(stale, last_seen); });
+socket.on('env_rejected', ({ meter_id, reading }) => {
+  if (meter_id !== 'MTR-01') return;
+  recentRejected = [reading, ...recentRejected].slice(0, 10); setEnvRejected(recentRejected);
+});
+
+$('budgetForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const res = await fetch('/api/budget/MTR-01', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ limit_kwh: +$('inLimit').value, warn_pct: +$('inWarn').value, period: 'daily' }),
+  });
+  if (res.ok) { document.activeElement.blur(); setBudget(await res.json()); }
+});
 $('envForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const body = {};
@@ -378,14 +440,12 @@ $('envForm').addEventListener('submit', async (e) => {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
   const out = await res.json();
-  $('envFormMsg').textContent = res.ok ? 'Saved: applies from the next reading' : out.error;
+  $('envFormMsg').textContent = res.ok ? 'Saved: flags re-checked with the latest reading' : out.error;
   $('envFormMsg').style.color = res.ok ? '' : css('--critical');
   if (res.ok) document.activeElement.blur();
 });
-socket.on('env', ({ reading, flags }) => { if (reading.meter_id === 'MTR-01') { addEnv(reading); setEnvFlags(flags); } });
-socket.on('env_flags', ({ meter_id, flags }) => { if (meter_id === 'MTR-01') setEnvFlags(flags); });
-socket.on('env_limits', ({ meter_id, limits }) => { if (meter_id === 'MTR-01') setEnvLimits(limits); });
-loadEnv();
+
+setSpan(spanMin);
 </script>
 </body>
 </html>

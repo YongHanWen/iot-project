@@ -10,3 +10,4 @@ edge/photos/
 edge/debug/
 edge/*.jpg
 edge/*.png
+edge/calibration.json

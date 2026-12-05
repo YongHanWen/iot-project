@@ -82,6 +82,15 @@ CREATE TABLE IF NOT EXISTS env_limits (
 
 INSERT INTO env_limits (meter_id) VALUES ('MTR-01') ON CONFLICT (meter_id) DO NOTHING;
 
+-- ---------- Sensor validation (safe to re-run) ----------
+-- Rejected temperature/humidity messages are stored too (is_valid = false + reason), like meter readings,
+-- and are left out of the flags, the charts and the reading link.
+ALTER TABLE env_readings ADD COLUMN IF NOT EXISTS is_valid      BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE env_readings ADD COLUMN IF NOT EXISTS reject_reason TEXT;
+ALTER TABLE env_readings ALTER COLUMN temp_c DROP NOT NULL;   -- an unparseable message has no value
+ALTER TABLE env_readings ALTER COLUMN rh     DROP NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_env_valid_ts ON env_readings (meter_id, ts DESC) WHERE is_valid;
+
 -- ---------- Duplicate protection and env link (added Dec 2026; safe to re-run) ----------
 -- MQTT QoS 1 can deliver a message twice. A repeat has the same meter, timestamp and seq, so it is skipped.
 ALTER TABLE readings     ADD COLUMN IF NOT EXISTS seq INTEGER;
@@ -92,6 +101,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_env_meter_ts_seq ON env_readings (meter_id,
 -- Each meter reading points to the temperature/humidity reading closest in time (at most ENV_JOIN_SEC apart)
 ALTER TABLE readings ADD COLUMN IF NOT EXISTS env_id BIGINT REFERENCES env_readings(id);
 
-CREATE OR REPLACE VIEW readings_with_env AS
+-- A view holds no data, so it is dropped and rebuilt: this also replaces any older version of it
+-- (CREATE OR REPLACE cannot change a view's columns).
+DROP VIEW IF EXISTS readings_with_env;
+CREATE VIEW readings_with_env AS
 SELECT r.*, e.temp_c, e.rh, e.dew_point_c
   FROM readings r LEFT JOIN env_readings e ON e.id = r.env_id;
