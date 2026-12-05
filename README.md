@@ -315,11 +315,13 @@ sudo systemctl enable --now mosquitto
 sudo systemctl restart mosquitto
 ```
 
-`allow_anonymous` is for a private network such as your hotspot only. Check from the **laptop terminal**:
+`allow_anonymous` is for a private network such as your hotspot only. Check from the **laptop terminal**, using the address only (no `user@` in front; that is only for `ssh` and `scp`):
 
 ```bash
-mosquitto_pub -h <pi-ip> -t test -m hello && echo "broker reachable"
+mosquitto_pub -h <pi-ip> -t test -m hello && echo "broker reachable"     # e.g. -h 10.252.178.114
 ```
+
+`Lookup error` means the address is mistyped (for example with `user@` in front); `Connection refused` means A2 was not applied on the Pi; a long wait then `timed out` means the laptop and Pi are not on the same network.
 
 **A3. Turn on the DHT22 driver (Pi terminal)**
 
