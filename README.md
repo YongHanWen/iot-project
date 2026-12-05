@@ -468,6 +468,12 @@ Replace `<pi-ip>` with the real address, e.g. `MQTT_URL=mqtt://172.20.10.4:1883`
 
 **B4. Check.** Open http://localhost:3000 in Chrome on the laptop. The `edge: online` pill is green, a new reading arrives every 5 s, and the big register shows the same number as the tablet. If not:
 
+- readings arrive but the readings table says *register rollback* or *implausible jump*: the database still holds readings from an earlier session with a different meter value. Clear them in the laptop terminal, and the next reading starts a fresh total:
+
+  ```bash
+  PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
+  ```
+
 - laptop terminal: `tail -20 logs/backend.log` (it must say it connected to MQTT);
 - Pi terminal: is the agent printing `[edge] #...` lines?
 - Section 10 lists common problems.
@@ -515,7 +521,7 @@ These three tests check what the simulator cannot: that the real camera reads co
 6. **Sensor.** **Pi:** `python3 env_test.py` gives sensible values; stop it with Ctrl+C.
 7. **Backend (B3).** **Laptop:** `bash run.sh stop`, then `TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend`. Open http://localhost:3000; `edge: online` turns green once the agent runs.
 8. **Budget.** On the dashboard, set the budget limit high (e.g. 1000 kWh) so no alarm fires during Tests A and B.
-9. **Clean start.** **Laptop:** clear old meter readings so no rollback rejection carries over:
+9. **Clean start.** **Laptop:** clear old meter readings so no rollback rejection carries over (Test A step 3 does this again just before its run, and Test C1 before its run):
 
    ```bash
    PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
@@ -527,39 +533,70 @@ These three tests check what the simulator cannot: that the real camera reads co
 
 **Pass if:** no wrong value is accepted; the final register on the dashboard equals the tablet; at least 90% of rounds are published (target).
 
-**Steps**
+**Steps.** Each step says where to type. Leave the backend (B3) running in the laptop tab the whole time.
 
-1. **Pi**, in the `edge` folder: note the start time and start the agent (B2), keeping its log:
+1. **Pi tab: stop the agent if it is already running.** If the Pi tab is scrolling `[edge] #... kWh` and `[env] ...` lines, the agent from B2 is running. It has to be restarted so that this hour's log is saved to a file. Press **Ctrl+C** in that tab and wait for the prompt to come back:
 
-   ```bash
-   date '+%F %T%z'                                              # start time
-   python3 meter_agent.py --host localhost 2>&1 | tee ~/testA_edge.log
+   ```
+   (.venv) yong@Yong:~/iot-project/edge $
    ```
 
-   Set a 60-minute timer and leave everything alone. Don't touch the tablet or the camera.
+   (The tab is busy while the agent runs; you cannot type other commands in it. If you need the Pi for something else during the hour, open a new tab and `ssh` in again.)
 
-2. After 60 minutes, tap the tablet screen, then **Pause**, and write down the meter's value. Wait for the next reading (5 s) and write down the value on the dashboard. They must be equal. Then stop the agent with Ctrl+C and note the end time with `date '+%F %T%z'`.
+2. **Tablet:** check the mock meter is running (not paused) at **×60** and **1,200 W**, in **Camera mode**.
 
-3. **Pi:** count rounds and sensor reads from the log:
+3. **Laptop tab: clear the old meter readings and save the start time.** This makes the database hold only this test's readings:
 
    ```bash
-   grep -c '^\[edge\] #'                ~/testA_edge.log   # rounds published
-   grep -c '^\[edge\] skipped'          ~/testA_edge.log   # rounds skipped
-   grep -c '^\[env\] .*%RH'             ~/testA_edge.log   # sensor reads that worked
-   grep -c '^\[env\] no reading'        ~/testA_edge.log   # sensor reads that failed
+   cd ~/iot-project
+   PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
+   date '+%F %T%z' | tee ~/testA_start.txt
+   ```
+
+   The first command prints `TRUNCATE TABLE`; the second prints the start time and saves it.
+
+4. **Pi tab: start the agent and save its output to a file** (still in `~/iot-project/edge` with `(.venv)` showing):
+
+   ```bash
+   python3 meter_agent.py --host localhost 2>&1 | tee -i ~/testA_edge.log
+   ```
+
+   It prints the same `[edge]` and `[env]` lines as before; they are now also saved in `~/testA_edge.log`. Check the dashboard: a new reading every 5 s.
+
+5. **Wait 60 minutes.** Set a timer and leave everything alone. Don't touch the tablet or the camera.
+
+6. **After 60 minutes, end the run:**
+   1. **Laptop tab:** save the end time:
+
+      ```bash
+      date '+%F %T%z' | tee ~/testA_end.txt
+      ```
+
+   2. **Tablet, right away:** tap the screen, then **Pause**. Write down the meter's value.
+   3. Wait 10 s. Write down the value on the dashboard's big register. **They must be equal.**
+   4. **Pi tab:** press **Ctrl+C** to stop the agent.
+
+7. **Pi tab: count rounds and sensor reads from the log:**
+
+   ```bash
+   grep -c '^\[edge\] #'          ~/testA_edge.log   # rounds published
+   grep -c '^\[edge\] skipped'    ~/testA_edge.log   # rounds skipped
+   grep -c '^\[env\] .*%RH'       ~/testA_edge.log   # sensor reads that worked
+   grep -c '^\[env\] no reading'  ~/testA_edge.log   # sensor reads that failed
    ```
 
    Published % = published / (published + skipped). About 720 rounds and 360 sensor reads are expected in one hour.
 
-4. **Laptop:** summarise the stored readings, using the start and end times from steps 1 and 2:
+8. **Laptop tab: summarise the stored readings** between the saved start and end times:
 
    ```bash
+   cd ~/iot-project
    PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db \
-     -v start='2026-12-08 14:00+08' -v end='2026-12-08 15:00+08' \
+     -v start="$(cat ~/testA_start.txt)" -v end="$(cat ~/testA_end.txt)" \
      -f docs/tests/test_a.sql | tee testA_db.txt
    ```
 
-   It prints:
+   It prints six short tables and saves them in `testA_db.txt`:
 
    | Query | What to read from it |
    |---|---|
@@ -570,9 +607,16 @@ These three tests check what the simulator cannot: that the real camera reads co
    | Q5 | Meter readings linked to a temperature/humidity reading |
    | Q6 | Temperature/humidity messages stored, valid and rejected, with the mean values |
 
-   The line check catches any wrong digit except a last-digit error of exactly ±0.1 kWh; the final-register check in step 2 and the 5-photo vote cover that case.
+   The line check catches any wrong digit except a last-digit error of exactly ±0.1 kWh; the final-register check in step 6 and the 5-photo vote cover that case.
 
-5. Optional, for the report's Fig. 5: copy one photo and its debug picture (`python3 capture.py`, then `python3 ocr_test.py photos/<photo>.jpg`).
+9. **Keep the evidence.** Copy the two files to Windows for the report. From the laptop tab:
+
+   ```bash
+   scp '<user>@<pi-ip>:~/testA_edge.log' ~/iot-project/
+   explorer.exe .
+   ```
+
+   (`testA_db.txt` is already in `~/iot-project`.)
 
 **Record**
 
