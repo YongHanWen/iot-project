@@ -9,6 +9,7 @@ const express = require('express');
 const mqtt = require('mqtt');
 const { Pool } = require('pg');
 const { Server } = require('socket.io');
+const E = require('./env');   // environment rules (pure, unit-tested: node --test)
 
 const CFG = {
   port: Number(process.env.PORT || 3000),
@@ -24,6 +25,7 @@ const CFG = {
   stuckMin: Number(process.env.ENV_STUCK_MIN || 30),         // identical env values this long => sensor stuck
   envJoinSec: Number(process.env.ENV_JOIN_SEC || 30),       // link a meter reading to env data at most this far apart
 };
+const ENV = E.loadConfig(process.env);   // step limits, hysteresis, offline time (see env.js)
 
 const pool = new Pool({ connectionString: CFG.dbUrl });
 const app = express();
@@ -62,22 +64,17 @@ async function budgetStatus(meterId) {
 
 
 // ---------- environment: temperature / humidity flags ----------
-// Each flag is evaluated on every env message (or by the timer for 'sensor_offline').
+// The rules (validation, dew point, flags with hysteresis, event state machine) are in env.js.
 // Active flags live in memory AND in env_events (raised_at / cleared_at), so a restart restores them.
-const FLAG_INFO = {
-  over_temp:    { icon: '🌡️', title: 'High temperature' },
-  high_rh:      { icon: '💧', title: 'High humidity' },
-  condensation: { icon: '❄️', title: 'Condensation risk' },
-  rapid_rise:   { icon: '📈', title: 'Rapid temperature rise' },
-  display_fog:  { icon: '🌫️', title: 'Meter unreadable in humid air' },
-  sensor_stuck: { icon: '🔁', title: 'Sensor value stuck' },
-  sensor_offline: { icon: '🔌', title: 'Sensor offline' },
-};
-const READING_FLAGS = ['over_temp', 'high_rh', 'condensation', 'rapid_rise', 'display_fog', 'sensor_stuck'];
-const LEVEL_RANK = { warning: 1, alarm: 2 };
-const envActive = new Map();   // meter_id -> Map(flag -> { level, message, since, eventId })
-const lastEnvAt = new Map();   // meter_id -> Date of last env message
-const lastReadingAt = new Map(); // meter_id -> Date of last meter reading (any, valid or not)
+const FLAG_INFO = E.FLAG_INFO;
+const READING_FLAGS = E.READING_FLAGS;
+const envActive = new Map();     // meter_id -> Map(flag -> { level, message, since, eventId })
+const lastReadingAt = new Map(); // meter_id -> ms of the last meter reading (any, valid or not)
+const envState = new Map();      // meter_id -> { lastValid, lastValidAt, pending, stale }
+function envOf(meterId) {
+  if (!envState.has(meterId)) envState.set(meterId, { lastValid: null, lastValidAt: null, pending: null, stale: false });
+  return envState.get(meterId);
+}
 
 async function ensureEnvSchema() {
   // Same statements as the environment part of db/schema.sql, so an old database gets the new tables.
@@ -85,11 +82,22 @@ async function ensureEnvSchema() {
   const part = sql.slice(sql.indexOf('-- ---------- Environment'));
   await pool.query(part);
   const { rows } = await pool.query(
-    'SELECT id, meter_id, flag, level, message, raised_at FROM env_events WHERE cleared_at IS NULL');
+    'SELECT id, meter_id, flag, level, message, raised_at FROM env_events WHERE cleared_at IS NULL ORDER BY raised_at');
   for (const e of rows) {
     if (!envActive.has(e.meter_id)) envActive.set(e.meter_id, new Map());
     envActive.get(e.meter_id).set(e.flag, { level: e.level, message: e.message, since: e.raised_at, eventId: e.id });
   }
+  // Latest valid environment reading per meter: step check baseline and staleness after a restart
+  const { rows: last } = await pool.query(
+    `SELECT DISTINCT ON (meter_id) id, meter_id, ts, received_at, temp_c::float, rh::float, dew_point_c::float
+       FROM env_readings WHERE is_valid ORDER BY meter_id, ts DESC`);
+  for (const r of last) {
+    const st = envOf(r.meter_id);
+    st.lastValid = { id: r.id, ts: r.ts, temp_c: r.temp_c, rh: r.rh, dew_point_c: r.dew_point_c };
+    st.lastValidAt = new Date(r.received_at).getTime();
+  }
+  const { rows: lr } = await pool.query('SELECT meter_id, MAX(received_at) AS at FROM readings GROUP BY meter_id');
+  for (const r of lr) lastReadingAt.set(r.meter_id, new Date(r.at).getTime());
   console.log(`[env] tables ready, ${rows.length} open flag(s) restored`);
 }
 
@@ -100,73 +108,28 @@ async function envLimits(meterId) {
   return l;
 }
 
-// Dew point (°C), Magnus formula with the Alduchov & Eskridge (1996) coefficients. Same as edge/env_sensor.py.
-const MAGNUS_A = 17.625, MAGNUS_B = 243.04;
-function dewPoint(tempC, rh) {
-  const g = Math.log(Math.max(rh, 0.1) / 100) + (MAGNUS_A * tempC) / (MAGNUS_B + tempC);
-  return (MAGNUS_B * g) / (MAGNUS_A - g);
-}
-
-// Wilson 95% interval for k successes out of n
-function wilson(k, n, z = 1.96) {
-  if (!n) return [null, null];
-  const p = k / n, d = 1 + (z * z) / n;
-  const c = p + (z * z) / (2 * n), w = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
-  return [+((c - w) / d).toFixed(4), +((c + w) / d).toFixed(4)];
-}
-
-// Pure rules: reading + context + limits -> list of { flag, level, message }
-function evaluateEnv(r, ctx, L) {
-  const out = [];
-  if (r.temp_c >= L.temp_alarm_c) out.push({ flag: 'over_temp', level: 'alarm', message: `${r.temp_c} °C (alarm at ${L.temp_alarm_c} °C)` });
-  else if (r.temp_c >= L.temp_warn_c) out.push({ flag: 'over_temp', level: 'warning', message: `${r.temp_c} °C (warning at ${L.temp_warn_c} °C)` });
-
-  if (r.rh >= L.rh_alarm) out.push({ flag: 'high_rh', level: 'alarm', message: `${r.rh} %RH (alarm at ${L.rh_alarm} %)` });
-  else if (r.rh >= L.rh_warn) out.push({ flag: 'high_rh', level: 'warning', message: `${r.rh} %RH (warning at ${L.rh_warn} %)` });
-
-  const spread = +(r.temp_c - r.dew_point_c).toFixed(1);
-  if (spread <= 1) out.push({ flag: 'condensation', level: 'alarm', message: `only ${spread} °C above dew point: water likely forming on cold surfaces` });
-  else if (spread <= L.dew_margin_c) out.push({ flag: 'condensation', level: 'warning', message: `${spread} °C above dew point (${r.dew_point_c} °C)` });
-
-  if (ctx.minTemp !== null && r.temp_c - ctx.minTemp >= L.rise_c) {
-    out.push({ flag: 'rapid_rise', level: 'warning',
-      message: `+${(r.temp_c - ctx.minTemp).toFixed(1)} °C within ${L.rise_window_min} min (cooling/ventilation?)` });
-  }
-  if (r.rh >= L.rh_warn && ctx.edgeOnline && ctx.readingGapSec !== null && ctx.readingGapSec >= CFG.readingGapSec) {
-    out.push({ flag: 'display_fog', level: 'warning',
-      message: `no meter reading for ${Math.round(ctx.readingGapSec)} s at ${r.rh} %RH: display may be fogged` });
-  }
-  if (ctx.stuck) out.push({ flag: 'sensor_stuck', level: 'warning', message: `same values for ${CFG.stuckMin} min: check the sensor` });
-  return out;
-}
-
 const activeList = (meterId) => [...(envActive.get(meterId) || new Map())].map(([flag, f]) => ({
   flag, level: f.level, message: f.message, since: f.since, ...FLAG_INFO[flag] }));
 
-// Raise / update / clear the flags owned by `scope`; returns true if anything changed.
+// Apply the event state machine (env.js diffEvents) for the flags owned by `scope`.
+// A level change (warning <-> alarm) closes the open event and opens a new one at the new level.
 async function applyFlags(meterId, results, scope) {
   if (!envActive.has(meterId)) envActive.set(meterId, new Map());
   const act = envActive.get(meterId);
   let changed = false;
-  for (const flag of scope) {
-    const now = results.find((x) => x.flag === flag);
-    const cur = act.get(flag);
-    if (now && !cur) {
+  for (const a of E.diffEvents(act, results, scope)) {
+    if (a.type === 'close') {
+      await pool.query('UPDATE env_events SET cleared_at = now() WHERE id = $1 AND cleared_at IS NULL', [a.eventId]);
+      act.delete(a.flag);
+      changed = true;
+    } else if (a.type === 'open') {
       const { rows: [e] } = await pool.query(
-        `INSERT INTO env_events (meter_id, flag, level, message) VALUES ($1,$2,$3,$4) RETURNING id, raised_at`,
-        [meterId, flag, now.level, now.message]);
-      act.set(flag, { level: now.level, message: now.message, since: e.raised_at, eventId: e.id });
+        'INSERT INTO env_events (meter_id, flag, level, message) VALUES ($1,$2,$3,$4) RETURNING id, raised_at',
+        [meterId, a.flag, a.level, a.message]);
+      act.set(a.flag, { level: a.level, message: a.message, since: e.raised_at, eventId: e.id });
       changed = true;
-    } else if (now && cur) {
-      if (LEVEL_RANK[now.level] > LEVEL_RANK[cur.level]) {           // escalation: keep worst level in the log
-        await pool.query('UPDATE env_events SET level = $2, message = $3 WHERE id = $1', [cur.eventId, now.level, now.message]);
-        changed = true;
-      } else if (now.level !== cur.level) changed = true;
-      cur.level = now.level; cur.message = now.message;
-    } else if (!now && cur) {
-      await pool.query('UPDATE env_events SET cleared_at = now() WHERE id = $1', [cur.eventId]);
-      act.delete(flag);
-      changed = true;
+    } else if (a.type === 'keep') {
+      act.get(a.flag).message = a.message;   // live text only; the event keeps the text it opened with
     }
   }
   if (changed) {
@@ -180,67 +143,105 @@ async function applyFlags(meterId, results, scope) {
   return changed;
 }
 
-async function handleEnv(meterId, msg) {
-  const temp = Number(msg.temp_c), rh = Number(msg.rh);
-  if (!Number.isFinite(temp) || !Number.isFinite(rh) || temp < -40 || temp > 80 || rh < 0 || rh > 100) {
-    console.error(`[env] ${meterId}: ignored implausible values`, msg);
-    return;
-  }
-  const ts = msg.ts ? new Date(msg.ts) : new Date();
-  if (await isDuplicate('env_readings', meterId, ts, msg)) {
-    return console.log(`[env] ${meterId} duplicate message seq ${msg.seq} ignored`);
-  }
-  let dew = Number(msg.dew_point_c);
-  if (!Number.isFinite(dew)) {                      // Magnus formula, same as the Pi
-    dew = +dewPoint(temp, rh).toFixed(1);
-  }
-  const r = { temp_c: temp, rh, dew_point_c: dew };
-  lastEnvAt.set(meterId, new Date());
-  const L = await envLimits(meterId);
-
+// Context for the flag rules, from valid readings only.
+async function envContext(meterId, r, ts, L) {
   const { rows: [w] } = await pool.query(
     `SELECT MIN(temp_c)::float AS min_temp FROM env_readings
-      WHERE meter_id = $1 AND ts >= $2::timestamptz - make_interval(mins => $3)`, [meterId, ts, L.rise_window_min]);
+      WHERE meter_id = $1 AND is_valid AND ts >= $2::timestamptz - make_interval(mins => $3) AND ts <= $2`,
+    [meterId, ts, L.rise_window_min]);
   // Stuck: every stored value over the last stuckMin minutes is identical, and so is this one
   const { rows: [st] } = await pool.query(
     `SELECT COUNT(*)::int AS n, MIN(temp_c)::float AS t0, MAX(temp_c)::float AS t1,
             MIN(rh)::float AS h0, MAX(rh)::float AS h1, MIN(ts) AS first
-       FROM env_readings WHERE meter_id = $1 AND ts >= $2::timestamptz - make_interval(mins => $3)`,
-    [meterId, ts, CFG.stuckMin]);
-  const stuck = st.n >= 5 && st.t0 === st.t1 && st.h0 === st.h1 && st.t0 === temp && st.h0 === rh
+       FROM env_readings WHERE meter_id = $1 AND is_valid
+        AND ts >= $2::timestamptz - make_interval(mins => $3) AND ts <= $2`, [meterId, ts, CFG.stuckMin]);
+  const stuck = st.n >= 5 && st.t0 === st.t1 && st.h0 === st.h1 && st.t0 === r.temp_c && st.h0 === r.rh
     && (ts - new Date(st.first)) / 60000 >= CFG.stuckMin * 0.9;
   const lr = lastReadingAt.get(meterId);
-  const ctx = {
-    minTemp: w.min_temp,
-    stuck,
+  return {
+    minTemp: w.min_temp, stuck,
     edgeOnline: edgeStatus.get(meterId) === 'online',
     readingGapSec: lr ? (Date.now() - lr) / 1000 : null,
   };
-
-  const results = evaluateEnv(r, ctx, L);
-  await applyFlags(meterId, results, [...READING_FLAGS, 'sensor_offline']);   // data arrived => not offline
-  const flags = activeList(meterId);
-
-  const { rows: [row] } = await pool.query(
-    `INSERT INTO env_readings (meter_id, ts, temp_c, rh, dew_point_c, flags, seq) VALUES ($1,$2,$3,$4,$5,$6,$7)
-     ON CONFLICT (meter_id, ts, seq) WHERE seq IS NOT NULL DO NOTHING
-     RETURNING id, meter_id, ts, temp_c::float, rh::float, dew_point_c::float, flags`,
-    [meterId, ts, temp, rh, dew, flags.map((f) => f.flag), seqOf(msg)]);
-  if (!row) return console.log(`[env] ${meterId} duplicate message seq ${msg.seq} ignored`);
-  io.emit('env', { reading: row, flags });
-  console.log(`[env] ${meterId} ${temp} °C ${rh} %RH dew ${dew} °C ` +
-    (flags.length ? flags.map((f) => `${f.level}:${f.flag}`).join(' ') : 'ok'));
 }
 
-// Sensor offline check: runs on a timer because "no message" never triggers handleEnv.
-setInterval(async () => {
-  for (const [meterId, at] of lastEnvAt) {
-    const age = (Date.now() - at) / 1000;
-    const res = age >= CFG.envOfflineSec
-      ? [{ flag: 'sensor_offline', level: 'warning', message: `no temperature/humidity data for ${Math.round(age)} s` }] : [];
-    try { await applyFlags(meterId, res, ['sensor_offline']); } catch (e) { console.error('[env] timer:', e.message); }
+const fits = (x) => (x !== null && Math.abs(x) < 9999 ? x : null);   // NUMERIC(5,1) column limit
+
+async function handleEnv(meterId, msg) {
+  const st = envOf(meterId);
+  const parsed = msg.ts ? new Date(msg.ts) : new Date();
+  const ts = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+  if (await isDuplicate('env_readings', meterId, ts, msg)) {
+    return console.log(`[env] ${meterId} duplicate message seq ${msg.seq} ignored`);
   }
-}, 15000);
+  const v = E.validateEnv(msg, st.lastValid, st.pending, ENV, ts);
+
+  if (!v.ok) {   // stored with its reason; does not touch flags, charts or the step baseline
+    const { rows: [row] } = await pool.query(
+      `INSERT INTO env_readings (meter_id, ts, temp_c, rh, dew_point_c, flags, is_valid, reject_reason, seq)
+       VALUES ($1,$2,$3,$4,NULL,'{}',false,$5,$6)
+       ON CONFLICT (meter_id, ts, seq) WHERE seq IS NOT NULL DO NOTHING
+       RETURNING id, meter_id, ts, temp_c::float, rh::float, reject_reason`,
+      [meterId, ts, fits(v.temp_c), fits(v.rh), v.reason, seqOf(msg)]);
+    if (!row) return console.log(`[env] ${meterId} duplicate message seq ${msg.seq} ignored`);
+    if (v.reason.startsWith('implausible step')) st.pending = { temp_c: v.temp_c, rh: v.rh, ts };
+    io.emit('env_rejected', { meter_id: meterId, reading: row });
+    return console.log(`[env] ${meterId} REJECTED: ${v.reason} (${msg.temp_c} °C, ${msg.rh ?? msg.rh_pct} %RH)`);
+  }
+
+  // The dew point is computed here from temperature and humidity (NULL when RH is 0)
+  const r = { temp_c: v.temp_c, rh: v.rh, dew_point_c: E.dewPoint(v.temp_c, v.rh) };
+  const { rows: [row] } = await pool.query(
+    `INSERT INTO env_readings (meter_id, ts, temp_c, rh, dew_point_c, flags, is_valid, seq)
+     VALUES ($1,$2,$3,$4,$5,'{}',true,$6)
+     ON CONFLICT (meter_id, ts, seq) WHERE seq IS NOT NULL DO NOTHING
+     RETURNING id, meter_id, ts, temp_c::float, rh::float, dew_point_c::float`,
+    [meterId, ts, r.temp_c, r.rh, r.dew_point_c, seqOf(msg)]);
+  if (!row) return console.log(`[env] ${meterId} duplicate message seq ${msg.seq} ignored`);
+  st.pending = null;
+  st.lastValid = { id: row.id, ts, ...r };
+  st.lastValidAt = Date.now();
+  if (st.stale) { st.stale = false; io.emit('env_stale', { meter_id: meterId, stale: false, last_seen: ts }); }
+
+  const L = await envLimits(meterId);
+  const results = E.evaluateFlags(r, await envContext(meterId, r, ts, L), L, envActive.get(meterId) || new Map(), ENV);
+  await applyFlags(meterId, results, [...READING_FLAGS, 'sensor_offline']);   // data arrived => not offline
+  const flags = activeList(meterId);
+  row.flags = flags.map((f) => f.flag);
+  await pool.query('UPDATE env_readings SET flags = $2 WHERE id = $1', [row.id, row.flags]);
+  io.emit('env', { reading: row, flags });
+  console.log(`[env] ${meterId} ${r.temp_c} °C ${r.rh} %RH dew ${r.dew_point_c ?? '-'} °C` +
+    (v.confirmed ? ' (step confirmed)' : '') + ' ' + (flags.length ? flags.map((f) => `${f.level}:${f.flag}`).join(' ') : 'ok'));
+}
+
+// Re-check the flags with the latest valid reading (after a threshold change, so it applies at once).
+async function reevaluate(meterId) {
+  const st = envOf(meterId);
+  if (!st.lastValid || st.stale) return;
+  const L = await envLimits(meterId);
+  const ts = new Date(st.lastValid.ts);
+  const results = E.evaluateFlags(st.lastValid, await envContext(meterId, st.lastValid, ts, L), L,
+    envActive.get(meterId) || new Map(), ENV);
+  await applyFlags(meterId, results, READING_FLAGS);
+}
+
+// Sensor offline / "No data": runs on a timer because "no message" never triggers handleEnv.
+setInterval(async () => {
+  for (const [meterId, st] of envState) {
+    if (!st.lastValidAt) continue;
+    const age = (Date.now() - st.lastValidAt) / 1000;
+    const stale = age >= ENV.offlineS;
+    try {
+      if (stale && !st.stale) {
+        st.stale = true;
+        io.emit('env_stale', { meter_id: meterId, stale: true, last_seen: st.lastValid?.ts });
+      }
+      await applyFlags(meterId, stale
+        ? [{ flag: 'sensor_offline', level: 'warning', message: `no valid temperature/humidity data for ${Math.round(age)} s` }]
+        : [], ['sensor_offline']);
+    } catch (e) { console.error('[env] timer:', e.message); }
+  }
+}, 5000);
 
 // ---------- ingest ----------
 // MQTT QoS 1 can deliver the same message twice: same meter, same timestamp, same seq.
@@ -256,7 +257,7 @@ async function isDuplicate(table, meterId, ts, msg) {
 async function nearestEnvId(meterId, ts) {
   const { rows: [e] } = await pool.query(
     `SELECT id FROM env_readings
-      WHERE meter_id = $1 AND ts BETWEEN $2::timestamptz - make_interval(secs => $3)
+      WHERE meter_id = $1 AND is_valid AND ts BETWEEN $2::timestamptz - make_interval(secs => $3)
                                      AND $2::timestamptz + make_interval(secs => $3)
       ORDER BY abs(extract(epoch FROM ts - $2::timestamptz)) LIMIT 1`, [meterId, ts, CFG.envJoinSec]);
   return e ? e.id : null;
@@ -284,12 +285,15 @@ async function handleReading(meterId, msg) {
     else if (delta > CFG.maxDeltaKwh) reject = `implausible jump (+${delta} kWh)`;
     else {
       // Display resolution is 0.1 kWh, so per-reading power is quantised; average over a window.
+      // Only once a FULL window exists: with 1-2 readings (first readings, or right after a TRUNCATE)
+      // no 0.1 kWh step may have happened yet, which used to plot a false 0 W.
       const { rows: [base] } = await pool.query(
         `SELECT kwh::float, ts FROM readings WHERE meter_id = $1 AND is_valid
           ORDER BY ts DESC OFFSET $2 LIMIT 1`, [meterId, CFG.powerWindow - 1]);
-      const ref = base || prev;
-      const dtSec = (ts - new Date(ref.ts)) / 1000;
-      if (dtSec > 0) powerW = +(((kwh - ref.kwh) * 3.6e6) / (dtSec * CFG.timeScale)).toFixed(1);
+      if (base) {
+        const dtSec = (ts - new Date(base.ts)) / 1000;
+        if (dtSec > 0) powerW = +(((kwh - base.kwh) * 3.6e6) / (dtSec * CFG.timeScale)).toFixed(1);
+      }
     }
   }
   if (reject) delta = null;
@@ -365,14 +369,18 @@ app.get('/api/meters', wrap(async (_req, res) => {
   res.json((await pool.query('SELECT * FROM meters ORDER BY meter_id')).rows);
 }));
 
+// ?limit=N (latest N, max 2000) or ?minutes=M (the last M minutes, max 20000 rows). Oldest first.
 app.get('/api/readings/:meter', wrap(async (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 120, 2000);
+  const minutes = Number(req.query.minutes);
+  const byTime = minutes > 0;
+  const limit = byTime ? 20000 : Math.min(Number(req.query.limit) || 120, 2000);
   const { rows } = await pool.query(
     `SELECT r.id, r.meter_id, r.ts, r.raw_text, r.kwh::float, r.delta_kwh::float, r.power_w::float,
             r.confidence, r.is_valid, r.reject_reason, r.env_id,
             e.temp_c::float AS env_temp_c, e.rh::float AS env_rh, e.dew_point_c::float AS env_dew_point_c
        FROM readings r LEFT JOIN env_readings e ON e.id = r.env_id
-      WHERE r.meter_id = $1 ORDER BY r.ts DESC LIMIT $2`, [req.params.meter, limit]);
+      WHERE r.meter_id = $1 ${byTime ? 'AND r.ts >= now() - make_interval(mins => $3)' : ''}
+      ORDER BY r.ts DESC LIMIT $2`, byTime ? [req.params.meter, limit, minutes] : [req.params.meter, limit]);
   res.json(rows.reverse());
 }));
 
@@ -395,18 +403,32 @@ app.put('/api/budget/:meter', wrap(async (req, res) => {
   res.json(budget);
 }));
 
+// Valid environment readings for the charts (?limit=N or ?minutes=M), plus active flags, limits,
+// staleness ("No data") and the last 10 rejected messages.
 app.get('/api/env/:meter', wrap(async (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 360, 5000);
+  const m = req.params.meter;
+  const minutes = Number(req.query.minutes);
+  const byTime = minutes > 0;
+  const limit = byTime ? 20000 : Math.min(Number(req.query.limit) || 360, 5000);
   const { rows } = await pool.query(
     `SELECT id, meter_id, ts, temp_c::float, rh::float, dew_point_c::float, flags
-       FROM env_readings WHERE meter_id = $1 ORDER BY ts DESC LIMIT $2`, [req.params.meter, limit]);
-  res.json({ readings: rows.reverse(), flags: activeList(req.params.meter), limits: await envLimits(req.params.meter) });
+       FROM env_readings WHERE meter_id = $1 AND is_valid
+        ${byTime ? 'AND ts >= now() - make_interval(mins => $3)' : ''}
+      ORDER BY ts DESC LIMIT $2`, byTime ? [m, limit, minutes] : [m, limit]);
+  const { rows: rejected } = await pool.query(
+    `SELECT id, ts, temp_c::float, rh::float, reject_reason FROM env_readings
+      WHERE meter_id = $1 AND NOT is_valid ORDER BY ts DESC LIMIT 10`, [m]);
+  const st = envOf(m);
+  res.json({
+    readings: rows.reverse(), flags: activeList(m), limits: await envLimits(m),
+    stale: st.stale, last_seen: st.lastValid?.ts ?? null, stale_after_s: ENV.offlineS, rejected,
+  });
 }));
 
 app.get('/api/env-events/:meter', wrap(async (req, res) => {
   const { rows } = await pool.query(
     `SELECT id, flag, level, message, raised_at, cleared_at FROM env_events
-      WHERE meter_id = $1 ORDER BY raised_at DESC LIMIT $2`, [req.params.meter, Math.min(Number(req.query.limit) || 20, 500)]);
+      WHERE meter_id = $1 ORDER BY raised_at DESC, id DESC LIMIT $2`, [req.params.meter, Math.min(Number(req.query.limit) || 20, 500)]);
   res.json(rows.map((e) => ({ ...e, ...FLAG_INFO[e.flag] })));
 }));
 
@@ -422,6 +444,7 @@ app.put('/api/env-limits/:meter', wrap(async (req, res) => {
             rise_c=$7, rise_window_min=$8, updated_at=now() WHERE meter_id=$1`,
     [req.params.meter, ...keys.map((k) => L[k])]);
   io.emit('env_limits', { meter_id: req.params.meter, limits: L });
+  await reevaluate(req.params.meter);   // new limits apply now: events close / open immediately
   res.json(L);
 }));
 
@@ -441,7 +464,7 @@ app.get('/api/analysis/env-rejections/:meter', wrap(async (req, res) => {
       if (!inBand.length) continue;
       const rej = inBand.filter((r) => !r.is_valid).length;
       out.push({ band: label(edges[i], edges[i + 1]), n: inBand.length, rejected: rej,
-        rate: +(rej / inBand.length).toFixed(4), ci95: wilson(rej, inBand.length) });
+        rate: +(rej / inBand.length).toFixed(4), ci95: E.wilson(rej, inBand.length) });
     }
     return out;
   };
