@@ -101,7 +101,18 @@ The laptop runs the backend, the database and the dashboard. Do this once, which
 
 ### 4.1 Recommended: WSL2 Ubuntu
 
-In the Ubuntu (WSL2) terminal, in the project folder:
+First get the code into Ubuntu (skip this if you already have the folder). In the Ubuntu (WSL2) terminal:
+
+```bash
+sudo apt-get update && sudo apt-get install -y git   # if git is missing
+cd ~
+git clone https://github.com/YongHanWen/iot-project.git
+cd iot-project
+```
+
+Every later laptop command in this README is run from this `iot-project` folder. To get the latest version later: `cd ~/iot-project && git pull`.
+
+Then, still in `~/iot-project`:
 
 ```bash
 sudo bash setup.sh   # installs Node.js, PostgreSQL, Mosquitto (+ clients), Python venv; creates the database
@@ -113,7 +124,7 @@ That is all. `run.sh` installs the backend's Node packages the first time it run
 
 We have not tested this path ourselves; the code has nothing Linux-specific, but the scripts do not run in Command Prompt, so each step is done by hand.
 
-1. Install [Node.js](https://nodejs.org/) (LTS), [PostgreSQL](https://www.postgresql.org/download/windows/) (remember the `postgres` password; tick *Command Line Tools*), and [Mosquitto](https://mosquitto.org/download/) (for `mosquitto_sub`/`mosquitto_pub`; for Path 1 it is also the local broker). Make sure PostgreSQL's `bin` folder is on your `PATH`.
+1. Get the code: install [Git for Windows](https://git-scm.com/download/win), then `git clone https://github.com/YongHanWen/iot-project.git` and `cd iot-project`. Install [Node.js](https://nodejs.org/) (LTS), [PostgreSQL](https://www.postgresql.org/download/windows/) (remember the `postgres` password; tick *Command Line Tools*), and [Mosquitto](https://mosquitto.org/download/) (for `mosquitto_sub`/`mosquitto_pub`; for Path 1 it is also the local broker). Make sure PostgreSQL's `bin` folder is on your `PATH`.
 2. Create the database, in Command Prompt in the project folder:
 
    ```bat
@@ -185,7 +196,7 @@ Logs are in `logs/`. Stop everything with `bash run.sh stop`.
 | 6.4 Start the edge agent | Pi | Every session |
 | 6.5 Start the backend (without the simulator) | Laptop | Every session |
 
-Work on the Pi over SSH (`ssh <user>@<pi-ip>` from the WSL2 terminal or Command Prompt) or Raspberry Pi Connect.
+Work on the Pi over SSH (`ssh <user>@<pi-ip>` from the WSL2 terminal or Command Prompt) or Raspberry Pi Connect. The Pi needs its own copy of the code (skip if it already has one): `cd ~ && git clone https://github.com/YongHanWen/iot-project.git`. Pi commands below are run in `~/iot-project`, or in `~/iot-project/edge` where they start with `cd edge`.
 
 ### 6.1 Wire and enable the AM2302 / DHT22
 
