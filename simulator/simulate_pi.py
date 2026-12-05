@@ -21,7 +21,7 @@ Payload (JSON) to  ntu/iot/lab/<METER_ID>/env  every --env-interval seconds:
           warning and alarm levels (alarm event closes, warning event opens), then back to normal
   hot     temperature climbs: rapid rise, high temperature warning, then alarm; then falls back to normal
   fault   nulls, out-of-range values, a one-sample spike, skipped messages, a duplicate and a non-JSON
-          message: all rejected or ignored, no flag should fire; then normal
+          message: all rejected or ignored, no temperature or humidity flag; "Sensor offline" fires once (no valid reading for over 60 s); then normal
   off     sends no temperature/humidity at all (dashboard shows "No data" and "Sensor offline")
 --no-meter sends only temperature/humidity (to test the environment while the real Pi reads the meter;
 then run the Pi with  meter_agent.py --no-env  so only one source sends temperature/humidity).
