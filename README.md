@@ -9,7 +9,7 @@ Term project for NTU COMME5047 Introduction to the Internet of Things. Industry 
 1. [Project status](#1-project-status)
 2. [How it works](#2-how-it-works)
 3. [Repository layout](#3-repository-layout)
-4. [Set up the laptop (once)](#4-set-up-the-laptop-once), then [choose a path](#which-path-next)
+4. [Set up the laptop (once)](#4-set-up-the-laptop-once), then [what to do after setup](#what-to-do-after-setup)
 5. [Path 1: run with the simulator (no Pi)](#5-path-1-run-with-the-simulator-no-pi)
 6. [Path 2: run with the Raspberry Pi](#6-path-2-run-with-the-raspberry-pi)
 7. [The three tests on the real hardware (A, B, C)](#7-the-three-tests-on-the-real-hardware)
@@ -118,7 +118,7 @@ Then, still in `~/iot-project`:
 sudo bash setup.sh   # installs Node.js, PostgreSQL, Mosquitto (+ clients), Python venv; creates the database
 ```
 
-That is all. `run.sh` installs the backend's Node packages the first time it runs.
+It is done when the last line says `Setup complete: mosquitto=active postgresql=active`. `run.sh` installs the backend's Node packages the first time it runs. **Next: [What to do after setup](#what-to-do-after-setup).**
 
 ### 4.2 Alternative: Windows Command Prompt, without WSL
 
@@ -147,14 +147,16 @@ We have not tested this path ourselves; the code has nothing Linux-specific, but
 
    Stop it with Ctrl+C. For the database commands, run `set PGPASSWORD=meter_pass` first, then `psql -h localhost -U meter -d meters_db ...` as shown.
 
-## Which path next?
+## What to do after setup
 
-After the one-time setup, pick **one** of these. You never run both at the same time: two programs publishing for the same meter give duplicate, jumping readings.
+Setup on the laptop is finished when `setup.sh` ends with `Setup complete: mosquitto=active postgresql=active`. Then:
 
-| Path | Use it for | Go to |
-|---|---|---|
-| **Path 1: simulator only** | Trying the software, developing, demo without hardware | Section 5 |
-| **Path 2: Raspberry Pi and camera** | The real system, and Tests A–C | Section 6, then Section 7 |
+1. **Optional, 2 minutes: check the laptop side works.** In `~/iot-project`, run `bash run.sh`, open http://localhost:3000 in your Windows browser, and watch a reading arrive every 5 s. Then stop it with `bash run.sh stop`. This uses the simulator (Path 1, Section 5); you do not need it again for the real system.
+2. **Set up the Raspberry Pi, once:** Section 6, Part A.
+3. **Run the real system:** Section 6, Part B. Do this every session.
+4. **Run the tests:** Section 7.
+
+Never run the simulator (Path 1) and the Pi (Path 2) at the same time: two programs sending readings for the same meter give duplicate, jumping readings.
 
 ## 5. Path 1: run with the simulator (no Pi)
 
@@ -186,19 +188,42 @@ Logs are in `logs/`. Stop everything with `bash run.sh stop`.
 
 ## 6. Path 2: run with the Raspberry Pi
 
-**Order.** Steps 6.1–6.3 are done once (and again only if the camera moves). After that, each time you run the system you only do **6.4 on the Pi** and **6.5 on the laptop**.
+You need two terminals:
 
-| Step | Where | When |
-|---|---|---|
-| 6.1 Wire and enable the DHT22 | Pi | Once |
-| 6.2 Let the laptop reach the broker on the Pi | Pi | Once |
-| 6.3 Point the camera and calibrate | Pi + tablet | Once, and after the camera moves |
-| 6.4 Start the edge agent | Pi | Every session |
-| 6.5 Start the backend (without the simulator) | Laptop | Every session |
+- **Laptop terminal:** WSL2 Ubuntu, in `~/iot-project`.
+- **Pi terminal:** on the Pi's own desktop, through Raspberry Pi Connect, or over SSH from the laptop terminal: `ssh <user>@<pi-ip>` (`<user>` is the Pi's user name; `<pi-ip>` is found in step A2).
 
-Work on the Pi over SSH (`ssh <user>@<pi-ip>` from the WSL2 terminal or Command Prompt) or Raspberry Pi Connect. The Pi needs its own copy of the code (skip if it already has one): `cd ~ && git clone https://github.com/YongHanWen/iot-project.git`. Pi commands below are run in `~/iot-project`, or in `~/iot-project/edge` where they start with `cd edge`.
+Every step below says which one to use.
 
-### 6.1 Wire and enable the AM2302 / DHT22
+### Part A: set up the Pi (once)
+
+Skip any step that is already done on your Pi.
+
+**A1. Get the code and the Python packages (Pi terminal)**
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git mosquitto mosquitto-clients python3-picamera2 python3-opencv python3-numpy
+cd ~
+git clone https://github.com/YongHanWen/iot-project.git      # already have it? cd ~/iot-project && git pull
+cd ~/iot-project
+python3 -m venv --system-site-packages .venv                  # uses the camera and OpenCV installed above
+.venv/bin/pip install "paho-mqtt>=2.1"                        # the agent needs paho-mqtt 2, newer than apt's
+.venv/bin/python -c "import picamera2, cv2, numpy, paho.mqtt; print('edge packages OK')"
+```
+
+**A2. Let the laptop reach the MQTT broker on the Pi (Pi terminal)**
+
+```bash
+printf 'listener 1883 0.0.0.0\nallow_anonymous true\n' | sudo tee /etc/mosquitto/conf.d/lan.conf
+sudo systemctl enable --now mosquitto
+sudo systemctl restart mosquitto
+hostname -I            # the first address is <pi-ip>: write it down
+```
+
+`allow_anonymous` is for a local network only. Check from the **laptop terminal**: `mosquitto_pub -h <pi-ip> -t test -m hello` must return without an error.
+
+**A3. Wire and enable the AM2302 / DHT22 (Pi)**
 
 | Wire | Pi pin |
 |---|---|
@@ -206,45 +231,74 @@ Work on the Pi over SSH (`ssh <user>@<pi-ip>` from the WSL2 terminal or Command 
 | Black (GND) | pin 6 |
 | Yellow (data) | pin 7 (GPIO 4) |
 
-Add this line to `/boot/firmware/config.txt` and reboot. The built-in `dht11` driver also reads the DHT22.
-
-```
-dtoverlay=dht11,gpiopin=4
-```
-
-Check it with `python3 edge/env_test.py`. Breathe on the sensor: the humidity should rise. If no sensor is found, the meter readings still work. Keep the sensor on a short cable away from the Pi, so the board's heat does not raise the reading.
-
-### 6.2 Let the laptop reach the broker on the Pi
-
-Mosquitto runs on the Pi; the laptop connects to it. It must accept connections from the laptop. Create `/etc/mosquitto/conf.d/lan.conf`:
-
-```
-listener 1883 0.0.0.0
-allow_anonymous true
-```
-
-(local network only), then `sudo systemctl restart mosquitto`. Find the Pi's address with `hostname -I`; below it is called `<pi-ip>`.
-
-### 6.3 Point the camera at the meter
-
-Open `mock_meter.html` in the tablet's browser (or use a real meter). Mount the camera 20–30 cm away, tilted 10–15° so it does not see its own reflection, and keep it fixed. Then, on the Pi:
+Keep the sensor on a short cable away from the Pi, so the board's heat does not raise the reading. Then, in the Pi terminal (the built-in `dht11` driver also reads the DHT22):
 
 ```bash
-cd edge
-python3 calibrate.py              # takes a photo and finds the digits; open calibration_check.png to check
-python3 capture.py --count 5      # optional: a few test photos in photos/
-python3 ocr_test.py photos/*.jpg  # optional: what the OCR reads in each; debug pictures in debug/
+echo 'dtoverlay=dht11,gpiopin=4' | sudo tee -a /boot/firmware/config.txt
+sudo reboot
 ```
 
-If automatic calibration fails, run `python3 calibrate.py --manual <photo>` from the Pi desktop and click the 4 corners of the digit area.
-
-Calibration is only a starting point: `meter_agent.py` re-finds the digits in every photo (`tracker.py`), so it follows small shifts, tilt and distance changes, and searches the whole photo after a big move. If there is no `calibration.json`, the agent finds the digits by itself in the first photo.
-
-### 6.4 Start the edge agent
+After the reboot:
 
 ```bash
-python3 meter_agent.py --host localhost     # broker on this Pi
+cd ~/iot-project && .venv/bin/python edge/env_test.py      # Ctrl+C to stop
 ```
+
+Breathe on the sensor: the humidity should rise. If no sensor is found, the meter readings still work without it.
+
+**A4. Point the camera at the meter and calibrate (Pi terminal + tablet)**
+
+1. Open the mock digital meter on the tablet. The page is `mock_meter.html` in the repo; the easiest way is to serve it from the Pi. In the Pi terminal:
+
+   ```bash
+   cd ~/iot-project && nohup python3 -m http.server 8000 > /dev/null 2>&1 &
+   ```
+
+   and on the tablet open `http://<pi-ip>:8000/mock_meter.html`. (Copying the file onto the tablet also works.)
+2. Mount the camera 20–30 cm from the tablet, tilted 10–15° so it does not see its own reflection, and fix it in place.
+3. Calibrate:
+
+   ```bash
+   cd ~/iot-project/edge
+   source ../.venv/bin/activate
+   python3 calibrate.py              # takes a photo and finds the digits
+   ```
+
+4. Check `calibration_check.png`: the red outline must sit around the digits, and the strip at the bottom must show the number on the tablet. To view it on the laptop, in the **laptop terminal**: `scp <user>@<pi-ip>:~/iot-project/edge/calibration_check.png /mnt/c/Users/Public/` and open it from `C:\Users\Public`.
+
+If automatic calibration fails, run `python3 calibrate.py --manual <photo>` from the Pi desktop and click the 4 corners of the digit area. Optional checks: `python3 capture.py --count 5` takes test photos into `photos/`, and `python3 ocr_test.py photos/*.jpg` shows what the OCR reads in each (debug pictures in `debug/`).
+
+Calibration is only a starting point: the agent re-finds the digits in every photo (`tracker.py`), so it follows small shifts, tilt and distance changes. Redo A4 only if the camera or tablet is moved a lot.
+
+### Part B: run the system (every session)
+
+**B1. Tablet.** Open the mock digital meter (A4 step 1; after a Pi reboot, start the `http.server` line again). Set the speed and load you want, e.g. **×60** and **1,200 W**. Keep the screen on.
+
+**B2. Pi terminal: start the edge agent.**
+
+```bash
+cd ~/iot-project/edge
+source ../.venv/bin/activate
+python3 meter_agent.py --host localhost
+```
+
+Leave it running. Each round it prints `[edge] #12 01235.1 kWh  votes 4/5  conf 0.927` when a reading is published, or `[edge] skipped (...)` when the photos did not agree; and every 10 s `[env] 24.6 C  61.2 %RH ...` or `[env] no reading this time` for the sensor. The crop of the last published reading is saved as `latest_snapshot.jpg`.
+
+**B3. Laptop terminal: start the backend, without the simulator.**
+
+```bash
+cd ~/iot-project
+bash run.sh stop                                                  # make sure the simulator is not running
+TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend
+```
+
+`TIME_SCALE` must equal the speed set on the tablet (×60 here), otherwise the power figure is off by that factor; use `TIME_SCALE=1` for a real meter.
+
+**B4. Check.** Open http://localhost:3000 in the Windows browser. The `edge: online` pill is green, a new reading arrives every 5 s, and the big register shows the same number as the tablet. If not: `tail -20 logs/backend.log` on the laptop, and the agent's output on the Pi (Section 10).
+
+**To stop:** Ctrl+C in the Pi terminal; `bash run.sh stop` in the laptop terminal. Press **Space** on the tablet to pause the mock meter while the backend is off, so the next reading is not rejected as a jump.
+
+### Agent options and start on boot
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -258,44 +312,31 @@ python3 meter_agent.py --host localhost     # broker on this Pi
 | `--no-env` | off | Don't use the sensor |
 | `--meter` | `MTR-01` | Meter ID used in the MQTT topics |
 
-Its log shows one line per round: `[edge] #12 01235.1 kWh  votes 4/5  conf 0.927` when a reading is published, or `[edge] skipped (...)` when the photos did not agree; and `[env] 24.6 C  61.2 %RH ...` or `[env] no reading this time` for the sensor. The photo crop of the last published reading is saved as `latest_snapshot.jpg`.
-
-Edge dependencies: `picamera2`, OpenCV (`cv2`), NumPy, and `paho-mqtt`.
-
-To start the agent automatically on boot, and restart it if it crashes:
+To start the agent automatically on boot, and restart it if it crashes (it uses `~/iot-project/.venv`):
 
 ```bash
+cd ~/iot-project/edge
 bash install_service.sh                  # broker on this Pi; add any meter_agent.py options after it
 journalctl -u meter-agent -f             # watch its output
+sudo systemctl stop meter-agent          # stop it, e.g. before calibrate.py or the tests
 ```
-
-### 6.5 Start the backend for real hardware
-
-On the laptop, start the backend **without** the simulator. Two publishers on the same meter give duplicate, jumping readings.
-
-```bash
-bash run.sh stop                                              # make sure the simulator is not running
-TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend
-```
-
-`TIME_SCALE` must equal the speed set on the mock digital meter (×60 here), otherwise the power figure is off by that factor. Use `TIME_SCALE=1` for a real meter.
 
 ## 7. The three tests on the real hardware
 
 These three tests check what the simulator cannot: that the real camera reads correctly, how soon a reading reaches the screen, and that the alarms work from real readings. Together they take about **2.5 hours**. Run them in this order: A, B, C. The results go into Table XX of the term report (and the "After" column of Table XVII).
 
-**Before you start:** the one-time setup (Section 4) and steps 6.1–6.3 of Path 2 must be done. You do not need Path 1. The checklist below starts the backend (6.5) for you, and each test says when to start the agent (6.4).
+**Before you start:** the one-time setup (Section 4) and Part A of Section 6 must be done. You do not need Path 1. The checklist below starts the backend (B3) for you, and each test says when to start the agent (B2).
 
-**Where to type:** every step says **Pi** (a terminal on the Raspberry Pi, e.g. over SSH) or **laptop** (the WSL2 Ubuntu terminal, in the project folder). Keep one terminal open on each.
+**Where to type:** every step says **Pi** (the Pi terminal, in `~/iot-project/edge` with `source ../.venv/bin/activate` done) or **laptop** (the laptop terminal, in `~/iot-project`). Keep one terminal open on each.
 
 ### 7.0 Before any test (15 min)
 
 1. **Clocks.** **Pi:** `timedatectl` must show `System clock synchronized: yes`. **Laptop:** in Windows, Settings → Time & language → Date & time → *Sync now* (WSL2 uses the Windows clock). The tests compare Pi timestamps with laptop times.
 2. **Tablet.** Turn off auto-lock and set brightness to full: the mock digital meter only counts while its page is visible. Open `mock_meter.html`, choose **LCD** style, **Speed ×60**, **Load 1,200 W**. Do not press *Power spike* or *Glitch* during the tests. At ×60 and 1,200 W the register rises 0.1 kWh every 5 s.
 3. **Agent off.** **Pi:** stop the service if it is running (`sudo systemctl stop meter-agent`). For the tests you start the agent by hand, so its log is saved, and the camera must be free for the next step.
-4. **Camera.** Fixed mount, no direct light on the tablet. **Pi:** `cd edge && python3 calibrate.py`, then check `calibration_check.png`.
+4. **Camera.** Fixed mount, no direct light on the tablet. **Pi:** `cd ~/iot-project/edge && source ../.venv/bin/activate && python3 calibrate.py`, then check `calibration_check.png` (A4).
 5. **Sensor.** **Pi:** `python3 env_test.py` gives sensible values; stop it with Ctrl+C.
-6. **Backend (step 6.5).** **Laptop:** `bash run.sh stop`, then `TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend`. Open http://localhost:3000; `edge: online` turns green once the agent runs.
+6. **Backend (B3).** **Laptop:** `bash run.sh stop`, then `TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend`. Open http://localhost:3000; `edge: online` turns green once the agent runs.
 7. **Budget.** On the dashboard, set the budget limit high (e.g. 1000 kWh) so no alarm fires during Tests A and B.
 8. **Clean start.** **Laptop:** clear old meter readings so no rollback rejection carries over:
 
@@ -311,7 +352,7 @@ These three tests check what the simulator cannot: that the real camera reads co
 
 **Steps**
 
-1. **Pi**, in the `edge` folder: note the start time and start the agent (step 6.4), keeping its log:
+1. **Pi**, in the `edge` folder: note the start time and start the agent (B2), keeping its log:
 
    ```bash
    date '+%F %T%z'                                              # start time
