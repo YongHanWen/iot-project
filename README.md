@@ -529,14 +529,18 @@ These three tests check what the simulator cannot: that the real camera reads co
 
 **Steps**
 
-1. **Pi**, in the `edge` folder: note the start time and start the agent (B2), keeping its log:
+1. **Pi terminal.** A terminal runs one program at a time: while `meter_agent.py` runs, that tab only shows its output and you cannot type other commands there.
+   - If the agent is **already running** in the Pi tab (lines like `[edge] #12 01248.7 kWh votes 5/5` keep appearing), press **Ctrl+C** once to stop it. The prompt `(.venv) yong@...:~/iot-project/edge $` comes back.
+   - If the prompt does not show `(.venv)` or `edge`, first run `cd ~/iot-project/edge && source ../.venv/bin/activate`.
+
+   Then type these two lines (or paste both at once). The first prints the start time, which you write down; the second starts the agent again and also saves everything it prints to `~/testA_edge.log`:
 
    ```bash
-   date '+%F %T%z'                                              # start time
+   date '+%F %T%z'
    python3 meter_agent.py --host localhost 2>&1 | tee ~/testA_edge.log
    ```
 
-   Set a 60-minute timer and leave everything alone. Don't touch the tablet or the camera.
+   Set a 60-minute timer and leave everything alone. Don't touch the tablet or the camera. To run any other Pi command during the hour, open a **second Pi tab**: in Windows Terminal click **+**, then `ssh <user>@<pi-ip>`. Do not press Ctrl+C in the first tab until step 2.
 
 2. After 60 minutes, tap the tablet screen, then **Pause**, and write down the meter's value. Wait for the next reading (5 s) and write down the value on the dashboard. They must be equal. Then stop the agent with Ctrl+C and note the end time with `date '+%F %T%z'`.
 
