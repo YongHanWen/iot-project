@@ -32,6 +32,8 @@ ap.add_argument("--decimals", type=int, default=1, help="digits after the decima
 ap.add_argument("--exposure", type=int, default=None, help="fixed exposure (if taking a new photo)")
 ap.add_argument("--scale", type=float, default=0.55, help="manual mode: window size (0.3-1.0)")
 ap.add_argument("--out", default="calibration.json")
+ap.add_argument("--time-limit", type=float, default=90,
+                help="automatic mode: give up after this many seconds in total (default 90)")
 args = ap.parse_args()
 
 # ---------- get the photo ----------
@@ -65,13 +67,16 @@ def save(cal, result):
 if not args.manual:
     import time
     import autocal
-    cal, result = autocal.auto_calibrate(img, args.digits, args.decimals)
+    end = time.time() + args.time_limit
+    print(f"searching the photo for the digits (usually a few seconds; gives up after {args.time_limit:.0f} s) ...", flush=True)
+    cal, result = autocal.auto_calibrate(img, args.digits, args.decimals, time_limit=max(1.0, end - time.time()))
     tries = 1
-    while cal is None and cam is not None and tries < 4:      # a digit may have been mid-change: try again
+    while cal is None and cam is not None and tries < 4 and time.time() < end - 2:   # a digit may have been mid-change
+        print(f"  not found ({result}); trying a new photo ({tries + 1} of 4) ...", flush=True)
         time.sleep(1.5)
         img = grab(cam)
         cv2.imwrite("calibration_photo.jpg", img)
-        cal, result = autocal.auto_calibrate(img, args.digits, args.decimals)
+        cal, result = autocal.auto_calibrate(img, args.digits, args.decimals, time_limit=max(1.0, end - time.time()))
         tries += 1
     if cam is not None:
         cam.stop()
