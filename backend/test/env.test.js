@@ -128,3 +128,11 @@ test('6. Wilson 95 % interval: 5 of 50 is about 0.043 - 0.214', () => {
   assert.equal(env.wilson(0, 10)[0], 0);
 });
 
+
+test('durations in flag messages are readable', () => {
+  const { fmtDuration } = require('../env.js');
+  assert.equal(fmtDuration(75), '75 s');
+  assert.equal(fmtDuration(600), '10 min');
+  assert.equal(fmtDuration(9000), '2.5 h');
+  assert.equal(fmtDuration(1627775), '18.8 days');
+});

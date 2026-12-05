@@ -68,6 +68,14 @@ function validateEnv(msg, prev, pending, cfg, ts) {
 
 // ---------- flag rules ----------
 // r = {temp_c, rh, dew_point_c}; L = thresholds (env_limits row); cur = Map(flag -> {level}) of active flags
+// 75 -> "75 s", 600 -> "10 min", 9000 -> "2.5 h", 200000 -> "2.3 days"
+function fmtDuration(sec) {
+  if (sec < 120) return `${Math.round(sec)} s`;
+  if (sec < 7200) return `${Math.round(sec / 60)} min`;
+  if (sec < 172800) return `${(sec / 3600).toFixed(1)} h`;
+  return `${(sec / 86400).toFixed(1)} days`;
+}
+
 // ctx = {minTemp, edgeOnline, readingGapSec, stuck}. Returns [{flag, level, message}].
 // Hysteresis: a flag RAISES at its limit, but only CLEARS (or steps down from alarm to warning) once the
 // value is past the limit by hystC / hystRh. That stops on/off flicker when a value sits on a limit.
@@ -107,7 +115,7 @@ function evaluateFlags(r, ctx, L, cur, cfg) {
   const humid = r.rh >= L.rh_warn || (lv('display_fog') && r.rh >= L.rh_warn - cfg.hystRh);
   if (humid && ctx.edgeOnline && ctx.readingGapSec !== null && ctx.readingGapSec >= cfg.readingGapS) {
     out.push({ flag: 'display_fog', level: 'warning',
-      message: `no meter reading for ${Math.round(ctx.readingGapSec)} s at ${r.rh} %RH: display may be fogged` });
+      message: `no meter reading for ${fmtDuration(ctx.readingGapSec)} at ${r.rh} %RH: display may be fogged` });
   }
   if (ctx.stuck) out.push({ flag: 'sensor_stuck', level: 'warning', message: `same values for ${cfg.stuckMin} min: check the sensor` });
   return out;
@@ -147,6 +155,7 @@ function wilson(k, n, z = 1.96) {
 }
 
 module.exports = {
+  fmtDuration,
   loadConfig, FLAG_INFO, READING_FLAGS, CONDENSATION_ALARM_C, MAGNUS_A, MAGNUS_B,
   dewPoint, validateEnv, evaluateFlags, levelFor, diffEvents, wilson,
 };

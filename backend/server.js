@@ -37,6 +37,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // ---------- budget ----------
 const edgeStatus = new Map();      // meter_id -> 'online' | 'offline' (retained MQTT)
+const edgeOnlineAt = new Map();    // meter_id -> ms when the edge was last seen coming online
 io.on('connection', (sock) => {
   for (const [meter_id, status] of edgeStatus) sock.emit('edge_status', { meter_id, status });
 });
@@ -157,11 +158,13 @@ async function envContext(meterId, r, ts, L) {
         AND ts >= $2::timestamptz - make_interval(mins => $3) AND ts <= $2`, [meterId, ts, CFG.stuckMin]);
   const stuck = st.n >= 5 && st.t0 === st.t1 && st.h0 === st.h1 && st.t0 === r.temp_c && st.h0 === r.rh
     && (ts - new Date(st.first)) / 60000 >= CFG.stuckMin * 0.9;
-  const lr = lastReadingAt.get(meterId);
+  // Gap since the last meter reading, but counted at most from when the edge came online:
+  // a reading from an earlier session (days ago) must not count as "readings stopped just now".
+  const since = Math.max(lastReadingAt.get(meterId) || 0, edgeOnlineAt.get(meterId) || 0);
   return {
     minTemp: w.min_temp, stuck,
     edgeOnline: edgeStatus.get(meterId) === 'online',
-    readingGapSec: lr ? (Date.now() - lr) / 1000 : null,
+    readingGapSec: since ? (Date.now() - since) / 1000 : null,
   };
 }
 
@@ -347,7 +350,9 @@ async function handleMessage(topic, buf) {
   const [, , , meterId, kind] = topic.split('/');
   if (kind !== 'reading' && kind !== 'status' && kind !== 'env') return;
   if (kind === 'status') {
-    edgeStatus.set(meterId, buf.toString());
+    const status = buf.toString();
+    if (status === 'online' && edgeStatus.get(meterId) !== 'online') edgeOnlineAt.set(meterId, Date.now());
+    edgeStatus.set(meterId, status);
     return io.emit('edge_status', { meter_id: meterId, status: buf.toString() });
   }
   try {
