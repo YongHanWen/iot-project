@@ -73,7 +73,7 @@ To see the environment flags, start the simulator with a scenario, e.g. `ENV_SCE
 | `normal` | About 25 °C and 60 %RH, no flags |
 | `hot` | Rapid rise, high temperature warning, then alarm, then back down: every flag and event closes |
 | `humid` | Condensation risk, high humidity warning, then alarm; drops to between the warning and alarm levels (the alarm event closes, a warning event opens), then back to normal |
-| `fault` | Nulls, out-of-range values, a one-sample spike, skipped and duplicate messages: rejected with reasons, no flag fires |
+| `fault` | Nulls, out-of-range values, a one-sample spike, skipped and duplicate messages: rejected with reasons; no temperature or humidity flag fires, but "Sensor offline" is raised once, because no valid reading arrives for over 60 s |
 | `off` | No temperature/humidity at all: the dashboard shows **No data** and **Sensor offline** |
 
 The scenario levels follow the thresholds set on the dashboard. With messages every 10 s, `hot` and `humid` take about 6–8 minutes.
