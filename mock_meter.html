@@ -2,7 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Full screen on tablets: browser bars take the page colour, and the page can run as a
+     home-screen web app with no browser bars at all (iPhone/iPad: Share -> Add to Home Screen). -->
+<meta name="theme-color" content="#161616">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Mock Meter">
 <title>Mock Digital Meter · 7-segment kWh display emulator</title>
 <style>
   /* Self-contained: no internet, no fonts, no libraries. Digits are drawn as real 7-segment shapes. */
@@ -67,6 +74,24 @@
   .note b { color: var(--text); }
   kbd { background: #111; border: 1px solid #444; border-radius: 4px; padding: 0 5px; font-size: 12px; }
   .hint { position: fixed; bottom: 10px; right: 14px; color: #555; font-size: 12px; }
+
+  /* Camera mode: only the meter, as large as the screen allows, nothing else on screen */
+  body.camera { padding: 0; gap: 0; min-height: 100vh; min-height: 100dvh; cursor: none;
+                -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: manipulation; }
+  body.camera .controls, body.camera .hint { display: none; }
+  body.camera .meter { width: min(98vw, 240vh); width: min(98vw, 240dvh); border-radius: 12px; box-shadow: none; }
+  body.camera .meter-top { font-size: clamp(12px, 1.6vw, 20px); }
+  body.camera .meter-bottom { font-size: clamp(11px, 1.4vw, 18px); }
+
+  /* Small toolbar shown for a few seconds when the screen is tapped in camera mode */
+  .toolbar { position: fixed; top: 12px; right: 12px; display: none; gap: 8px; z-index: 10; cursor: auto; }
+  .toolbar.show { display: flex; }
+  .toolbar button { padding: 12px 16px; font-size: 16px; background: rgba(40,40,40,.92); }
+
+  .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: min(92vw, 640px);
+           background: #2d2d2d; border: 1px solid #555; border-radius: 10px; padding: 12px 16px;
+           font-size: 14px; line-height: 1.5; display: none; z-index: 20; }
+  .toast.show { display: block; }
 </style>
 </head>
 <body class="lcd">
@@ -126,21 +151,31 @@
     <div class="ctl">
       <label>View</label>
       <div class="row">
+        <button id="camera" class="primary">Camera mode</button>
         <button id="full">Full screen</button>
         <button id="hide">Hide controls</button>
       </div>
     </div>
 
     <p class="note">
-      <b>For the camera:</b> press <kbd>F</kbd> for full screen and <kbd>H</kbd> to hide these controls, so only the meter is visible.
-      Other keys: <kbd>Space</kbd> pause · <kbd>S</kbd> spike · <kbd>G</kbd> glitch.<br>
+      <b>For the camera:</b> tap <b>Camera mode</b>. The page goes full screen, hides these controls, enlarges the meter and tries to keep the screen on.
+      In camera mode, <b>tap the screen</b> to show <i>Pause</i>, <i>Full screen</i> and <i>Exit</i> for a few seconds.
+      If the browser bars stay visible (iPhone, or an older iPad), add this page to the home screen (Share → <i>Add to Home Screen</i>) and open it from there.<br>
+      Keys: <kbd>C</kbd> camera mode · <kbd>F</kbd> full screen · <kbd>H</kbd> hide controls · <kbd>Space</kbd> pause · <kbd>S</kbd> spike · <kbd>G</kbd> glitch.<br>
       <b>Match the backend:</b> start the backend with <code>SIM_TIME_SCALE</code> equal to the speed above (e.g. ×60 → <code>SIM_TIME_SCALE=60</code>), otherwise its power figure is off by that factor.<br>
       <b>Never set the value lower than before</b> while the backend is running: a meter can't go backwards, so every new reading will be rejected as a "register rollback".
       If you must restart lower, clear old readings first: <code>TRUNCATE readings;</code>. The value is remembered when you reload this page.
     </p>
   </div>
 
-  <div class="hint" id="hint">H: show / hide controls · F: full screen</div>
+  <div class="hint" id="hint">C: camera mode · F: full screen · H: show / hide controls</div>
+
+  <div class="toolbar" id="toolbar">
+    <button id="tbPause">Pause</button>
+    <button id="tbFull">Full screen</button>
+    <button id="tbExit">Exit camera mode</button>
+  </div>
+  <div class="toast" id="toast"></div>
 
 <script>
   // ---------- Display format: matches the simulator and meters.digits=6, decimals=1 ----------
@@ -291,13 +326,84 @@
     const off = document.body.classList.toggle('noghost');
     $('ghost').textContent = off ? 'Show ghost segments' : 'Hide ghost segments';
   };
-  const toggleFull = () => {
+  // ---------- Full screen (standard API, plus the webkit prefix used by older iPad Safari) ----------
+  const root = document.documentElement;
+  const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+  const fsSupported = () => !!(root.requestFullscreen || root.webkitRequestFullscreen);
+  const standalone = () => navigator.standalone === true ||
+    (window.matchMedia && (matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches));
+
+  let toastTimer = 0;
+  function toast(msg, ms = 7000) {
+    $('toast').textContent = msg; $('toast').classList.add('show');
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').classList.remove('show'), ms);
+  }
+  const FS_HELP = 'This browser will not go full screen from a web page. ' +
+    'iPhone or iPad: tap Share, then "Add to Home Screen", and open the page from the new icon: it then has no browser bars. ' +
+    'Android: use Chrome.';
+
+  function enterFull() {
+    if (standalone() || fsElement()) return;
+    if (!fsSupported()) { toast(FS_HELP); return; }
     try {
-      if (!document.fullscreenElement) document.documentElement.requestFullscreen();
-      else document.exitFullscreen();
-    } catch (e) { /* not supported */ }
-  };
+      const r = root.requestFullscreen ? root.requestFullscreen({ navigationUI: 'hide' }) : root.webkitRequestFullscreen();
+      if (r && r.catch) r.catch(() => toast(FS_HELP));
+    } catch (e) { toast(FS_HELP); }
+  }
+  function exitFull() {
+    if (!fsElement()) return;
+    try {
+      const r = document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen();
+      if (r && r.catch) r.catch(() => {});
+    } catch (e) { /* ignore */ }
+  }
+  const toggleFull = () => (fsElement() ? exitFull() : enterFull());
   $('full').onclick = toggleFull;
+
+  // ---------- Keep the screen on (where the browser allows it: https, localhost or a local file) ----------
+  let wakeLock = null;
+  async function keepAwake(on) {
+    try {
+      if (on && 'wakeLock' in navigator && !wakeLock) {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      } else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+    } catch (e) { wakeLock = null; }
+  }
+
+  // ---------- Camera mode: full screen + controls hidden + bigger meter + screen kept on ----------
+  const inCamera = () => document.body.classList.contains('camera');
+  let tbTimer = 0;
+  function showToolbar() {
+    $('tbPause').textContent = paused ? 'Resume' : 'Pause';
+    $('tbFull').style.display = (fsElement() || standalone()) ? 'none' : '';
+    $('toolbar').classList.add('show');
+    clearTimeout(tbTimer); tbTimer = setTimeout(() => $('toolbar').classList.remove('show'), 4000);
+  }
+  function enterCamera() {
+    document.body.classList.add('camera');
+    const fsOk = standalone() || fsSupported();
+    enterFull(); keepAwake(true);
+    const lockTip = 'Turn off the tablet\'s auto-lock so the screen stays on.';
+    const noWake = !('wakeLock' in navigator) || !window.isSecureContext;
+    if (!fsOk) toast(FS_HELP + (noWake ? ' ' + lockTip : ''), 12000);
+    else if (noWake) toast('Camera mode on. ' + lockTip + ' Tap the screen for Pause and Exit.', 5000);
+  }
+  function exitCamera() {
+    document.body.classList.remove('camera');
+    $('toolbar').classList.remove('show');
+    exitFull(); keepAwake(false);
+  }
+  $('camera').onclick = enterCamera;
+  $('tbExit').onclick = (e) => { e.stopPropagation(); exitCamera(); };
+  $('tbFull').onclick = (e) => { e.stopPropagation(); enterFull(); showToolbar(); };
+  $('tbPause').onclick = (e) => { e.stopPropagation(); togglePause(); showToolbar(); };
+  document.addEventListener('click', (e) => {
+    if (inCamera() && !e.target.closest('.toolbar') && !e.target.closest('#camera')) showToolbar();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && inCamera()) keepAwake(true);   // the lock is dropped when the page is hidden
+  });
   const toggleControls = () => {
     const hidden = $('controls').classList.toggle('hidden');
     $('hint').style.display = hidden ? 'none' : '';
@@ -307,7 +413,8 @@
   document.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     const k = e.key.toLowerCase();
-    if (k === 'h') toggleControls();
+    if (k === 'c') (inCamera() ? exitCamera() : enterCamera());
+    else if (k === 'h') toggleControls();
     else if (k === 'f') toggleFull();
     else if (k === ' ') { e.preventDefault(); togglePause(); }
     else if (k === 's') doSpike();

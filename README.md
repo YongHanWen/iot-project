@@ -381,8 +381,10 @@ The page is `mock_meter.html` in the repo. The easiest way to open it on the tab
    ```
 
 2. On the tablet (on the hotspot), open the browser at `http://<pi-ip>:8000/mock_meter.html`.
-3. Below the meter are its controls. It starts in **LCD** style (the button offers *Switch to LED*). Choose the **Speed** (×60 for the tests) and set the **Load** slider (1,200 W for the tests). Tap **Full screen**, and **Hide controls** if you like, so the meter fills the screen. To get the controls back on a tablet, reload the page: it remembers the value, speed and load. (With a keyboard: **H** hides/shows the controls, **F** full screen, **Space** pause.)
-4. Turn off the tablet's auto-lock and set the brightness high: the meter only counts while its page is on screen.
+3. Below the meter are its controls. It starts in **LCD** style (the button offers *Switch to LED*). Choose the **Speed** (×60 for the tests) and set the **Load** slider (1,200 W for the tests). Then tap **Camera mode**: the page goes full screen, hides the controls, enlarges the meter and, where the browser allows, keeps the screen on. In camera mode, **tap the screen** to show *Pause*, *Full screen* and *Exit camera mode* for a few seconds. The page remembers its value, speed and load if reloaded.
+
+   **If the browser bars stay visible** (an iPhone, or an older iPad): open the page in Safari, tap **Share → Add to Home Screen**, and open it from the new icon; it then runs with no browser bars. On Android, use Chrome. (With a keyboard: **C** camera mode, **F** full screen, **H** hide controls, **Space** pause.)
+4. Turn off the tablet's auto-lock and set the brightness high: the meter only counts while its page is on screen. Camera mode tries to keep the screen on, but a page served over plain `http://` from the Pi is usually not allowed to, so turn auto-lock off anyway.
 
 (Copying `mock_meter.html` onto the tablet and opening it there also works.)
 
@@ -446,7 +448,7 @@ Replace `<pi-ip>` with the real address, e.g. `MQTT_URL=mqtt://172.20.10.4:1883`
 - Pi terminal: is the agent printing `[edge] #...` lines?
 - Section 10 lists common problems.
 
-**To stop:** Ctrl+C in the Pi terminal (stops the agent); `bash run.sh stop` in the laptop terminal (stops the backend). Pause the mock meter while the backend is off (tap **Pause**, or **Space** on a keyboard), so the next reading is not rejected as a jump. Shut the Pi down with `sudo shutdown now` and wait for the green light to stop blinking before unplugging it.
+**To stop:** Ctrl+C in the Pi terminal (stops the agent); `bash run.sh stop` in the laptop terminal (stops the backend). Pause the mock meter while the backend is off (in camera mode tap the screen, then **Pause**), so the next reading is not rejected as a jump. Shut the Pi down with `sudo shutdown now` and wait for the green light to stop blinking before unplugging it.
 
 ### Agent options and start on boot
 
@@ -483,7 +485,7 @@ These three tests check what the simulator cannot: that the real camera reads co
 
 1. **Power and network (B0).** Hotspot on; laptop, tablet and Pi on it; Pi powered; you are logged in to the Pi (`ssh <user>@<pi-ip>`) in one tab and have a laptop tab in `~/iot-project`.
 2. **Clocks.** **Pi:** `timedatectl` must show `System clock synchronized: yes`. **Laptop:** in Windows, Settings → Time & language → Date & time → *Sync now* (WSL2 uses the Windows clock). The tests compare Pi timestamps with laptop times.
-3. **Tablet (A5).** Open `http://<pi-ip>:8000/mock_meter.html` (start the page server on the Pi first if the Pi was restarted). Choose **LCD** style, **Speed ×60**, **Load 1,200 W**. Leave the controls visible below the meter, so you can tap **Pause** later. Auto-lock off, brightness high: the meter only counts while its page is on screen. Do not tap *Power spike* or *Glitch* during the tests. At ×60 and 1,200 W the register rises 0.1 kWh every 5 s.
+3. **Tablet (A5).** Open `http://<pi-ip>:8000/mock_meter.html` (start the page server on the Pi first if the Pi was restarted). Choose **LCD** style, **Speed ×60**, **Load 1,200 W**, then tap **Camera mode** (tap the screen any time to get *Pause* and *Exit*). Auto-lock off, brightness high: the meter only counts while its page is on screen. Do not tap *Power spike* or *Glitch* during the tests. At ×60 and 1,200 W the register rises 0.1 kWh every 5 s.
 4. **Agent off.** **Pi:** stop the service if it is running (`sudo systemctl stop meter-agent`). For the tests you start the agent by hand, so its log is saved, and the camera must be free for the next step.
 5. **Camera.** Fixed mount, no direct light on the tablet. **Pi:** `cd ~/iot-project/edge && source ../.venv/bin/activate && python3 calibrate.py`, then check `calibration_check.png` (A6).
 6. **Sensor.** **Pi:** `python3 env_test.py` gives sensible values; stop it with Ctrl+C.
@@ -512,7 +514,7 @@ These three tests check what the simulator cannot: that the real camera reads co
 
    Set a 60-minute timer and leave everything alone. Don't touch the tablet or the camera.
 
-2. After 60 minutes, tap **Pause** on the tablet (or **Space** on a keyboard) and write down the meter's value. Wait for the next reading (5 s) and write down the value on the dashboard. They must be equal. Then stop the agent with Ctrl+C and note the end time with `date '+%F %T%z'`.
+2. After 60 minutes, tap the tablet screen, then **Pause**, and write down the meter's value. Wait for the next reading (5 s) and write down the value on the dashboard. They must be equal. Then stop the agent with Ctrl+C and note the end time with `date '+%F %T%z'`.
 
 3. **Pi:** count rounds and sensor reads from the log:
 
@@ -567,7 +569,7 @@ These three tests check what the simulator cannot: that the real camera reads co
 
 **Steps**
 
-1. **Pi:** start the agent again: `python3 meter_agent.py --host localhost`. Resume the mock meter (tap **Pause** again) at ×60, 1,200 W. Leave the agent running through Test C.
+1. **Pi:** start the agent again: `python3 meter_agent.py --host localhost`. Resume the mock meter (tap the screen, then **Resume**) at ×60, 1,200 W. Leave the agent running through Test C.
 2. Put the tablet and the laptop side by side so both displays are in one camera frame. Set the dashboard's chart span to 15 min; the large register at the top is what you time.
 3. Film both screens with a phone for about 2 minutes (30 fps or more; landscape).
 4. On a laptop, step through the video frame by frame (for example VLC: press **E** to step one frame). For each of 10 changes of the tablet's last digit, write down:
@@ -812,7 +814,7 @@ npx tailwindcss@3.4.16 -o backend/public/vendor/tailwind.css --content backend/p
 - **`ModuleNotFoundError` (e.g. `paho` or `cv2`) on the Pi.** The Python environment is not active: `cd ~/iot-project/edge && source ../.venv/bin/activate` (A1).
 - **The backend log says it cannot connect to MQTT.** Check `MQTT_URL` has the current `<pi-ip>`, the broker accepts the laptop (A2), and the Pi is on.
 - **The camera is busy.** Only one program can use it. Stop the agent (or `sudo systemctl stop meter-agent`) before `capture.py`, `calibrate.py` or `ocr_test.py`.
-- **Every reading is rejected as *register rollback* or *implausible jump*.** The register on the meter went backwards or jumped compared with the last stored value. With the mock meter this happens if the page is reset, or kept running while the backend is off; with the simulator, after a restart. Pause the mock meter (tap **Pause**) when you stop the backend, or clear the old readings (energy totals restart from 0; temperature/humidity data is kept):
+- **Every reading is rejected as *register rollback* or *implausible jump*.** The register on the meter went backwards or jumped compared with the last stored value. With the mock meter this happens if the page is reset, or kept running while the backend is off; with the simulator, after a restart. Pause the mock meter (tap the screen, then **Pause**) when you stop the backend, or clear the old readings (energy totals restart from 0; temperature/humidity data is kept):
 
   ```bash
   PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
