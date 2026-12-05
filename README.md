@@ -1,10 +1,40 @@
 # Edge Vision-Based Digital Meter Reading and Remote Inspection System
 
-A camera on a Raspberry Pi reads a 7-segment kWh meter, so nobody has to walk to the meter and write the number down. The reading and the temperature and humidity next to the meter go over MQTT to a laptop. The laptop checks each reading, stores it in PostgreSQL, tracks energy use against a budget, and shows it all on a live web dashboard.
+A camera on a Raspberry Pi reads a 7-segment kWh meter, so nobody has to walk to the meter and write the number down. The reading, and the air temperature and humidity next to the meter, go over MQTT to a laptop. The laptop checks each reading, stores it in PostgreSQL, tracks energy use against a budget, raises alarms, and shows it all on a live web dashboard.
 
 Term project for NTU COMME5047 Introduction to the Internet of Things. Industry partner: NEXCOM International Co., Ltd.
 
-## How it fits together
+**Contents**
+
+1. [Project status](#1-project-status)
+2. [How it works](#2-how-it-works)
+3. [Repository layout](#3-repository-layout)
+4. [Quick start: software only, no Pi](#4-quick-start-software-only-no-pi)
+5. [Running with the Raspberry Pi](#5-running-with-the-raspberry-pi)
+6. [The three tests on the real hardware (A, B, C)](#6-the-three-tests-on-the-real-hardware)
+7. [Tests already passed with the simulator](#7-tests-already-passed-with-the-simulator)
+8. [Reference: MQTT, checks, settings, REST API](#8-reference)
+9. [Day to day and troubleshooting](#9-day-to-day-and-troubleshooting)
+10. [Known limits and future work](#10-known-limits-and-future-work)
+11. [Team](#11-team)
+
+---
+
+## 1. Project status
+
+The project is at the **assembly and test stage** (December 2026).
+
+| Part | Status |
+|---|---|
+| Backend, database, dashboard | Done. Verified end to end with the simulator (Section 7). |
+| Edge OCR on the Pi (`edge/`) | Done in code: camera, automatic calibration, digit tracker, 5-photo vote. Tested on synthetic photos. |
+| DHT22 temperature and humidity | Done in code and with the simulator: validation, dew point, 7 flags, events. |
+| Reliable delivery | Done: persistent MQTT session, in-order handling, duplicate protection. |
+| Offline dashboard, start on boot | Done. |
+| **Tests A–C on the real hardware** | **To do.** Step-by-step guide in [Section 6](#6-the-three-tests-on-the-real-hardware). |
+| Snapshots, misread recovery, cost, 24 h run, fault drills, temperature/humidity analysis | Future work ([Section 10](#10-known-limits-and-future-work)). |
+
+## 2. How it works
 
 ```
  Tablet                    Raspberry Pi 4                         Laptop (WSL2 Ubuntu)
@@ -12,19 +42,24 @@ Term project for NTU COMME5047 Introduction to the Internet of Things. Industry 
  │ mock digital │ ───────▶ │ Pi Camera → OCR → vote   │ ────────▶ │ server.js (Node.js)      │
  │ meter        │          │ AM2302 / DHT22 (GPIO 4)  │           │  validate → PostgreSQL   │
  │ (mock_meter  │          │ meter_agent.py           │           │  budget + env flags      │
- │  .html)      │          │                          │           │  dashboard on :3000      │
+ │  .html)      │          │ Mosquitto broker         │           │  dashboard on :3000      │
  └──────────────┘          └──────────────────────────┘           └──────────────────────────┘
 ```
 
-| Part | Where | What it does |
-|---|---|---|
-| Mock digital meter | `mock_meter.html`, on a tablet | Draws a 6-digit 7-segment kWh display (LCD or LED style) that counts up. Stands in for a real meter in tests. |
-| Edge agent | `edge/`, on the Raspberry Pi | Takes 5 photos, reads each with OCR, publishes only if at least 3 agree. Reads temperature and humidity in a background thread. |
-| Backend | `backend/server.js`, on the laptop | Receives MQTT, rejects bad readings, computes ΔkWh and power, checks the budget, raises environment flags, serves the dashboard and REST API. |
-| Database | `db/schema.sql` | PostgreSQL tables for meters, readings, budgets and environment data. |
-| Simulator | `simulator/simulate_pi.py` | Sends realistic meter readings, including occasional OCR mistakes, and temperature/humidity, so the backend can run without the Pi. |
+Three devices: the **tablet** shows the mock digital meter in place of a real one; the **Raspberry Pi 4** with a Pi Camera and a DHT22 reads the meter and the air and runs the MQTT broker; the **laptop** runs the backend, database and dashboard.
 
-## Repository layout
+**One meter reading, step by step**
+
+1. Every 5 s the Pi takes 5 photos of the display from the running camera.
+2. Each photo is flattened from 4 corners (found by calibration and re-checked on every photo by `tracker.py`), turned black and white (Otsu threshold), and each digit is read from 7 small zones, one per segment. A pattern that is not a digit becomes `?`.
+3. The Pi publishes the reading **only if at least 3 of the 5 photos agree, each with confidence ≥ 0.8**. Otherwise the round is skipped. A missing reading is better than a wrong one.
+4. The backend checks the value against history (it cannot go down, and cannot jump more than 1 kWh), computes ΔkWh and power, and stores it. A rejected reading is stored with its reason and left out of the totals.
+5. The budget is recomputed: warning at 80%, alarm at 100%.
+6. The dashboard updates live over Socket.IO.
+
+In parallel, every 10 s the Pi reads the DHT22 and publishes temperature, humidity and dew point on their own topic. The backend validates them, raises environment flags, and links each meter reading to the air at that moment.
+
+## 3. Repository layout
 
 ```
 ├─ setup.sh               one-time system setup on the laptop (needs sudo)
@@ -38,7 +73,9 @@ Term project for NTU COMME5047 Introduction to the Internet of Things. Industry 
 │  └─ public/
 │     ├─ index.html        dashboard
 │     └─ vendor/           Chart.js, Tailwind CSS and the 7-segment font, served locally (no internet needed)
-├─ docs/env_feature.md    every environment rule, default and interface, as built (for the report)
+├─ docs/
+│  ├─ env_feature.md      every environment rule, default and interface, as built
+│  └─ tests/test_a.sql    queries that summarise Test A
 ├─ simulator/
 │  └─ simulate_pi.py      stands in for the Pi when testing without hardware
 ├─ edge/                  runs on the Raspberry Pi
@@ -55,16 +92,16 @@ Term project for NTU COMME5047 Introduction to the Internet of Things. Industry 
 │  └─ install_service.sh  run meter_agent.py on boot (systemd)
 ```
 
-## Quick start: software only (no Pi needed)
+## 4. Quick start: software only, no Pi
 
 On the laptop, in WSL2 Ubuntu:
 
 ```bash
-sudo bash setup.sh   # once: installs Node.js, PostgreSQL, Mosquitto, Python venv; creates the database
+sudo bash setup.sh   # once: installs Node.js, PostgreSQL, Mosquitto (+ clients), Python venv; creates the database
 bash run.sh          # starts the backend and the simulator
 ```
 
-Open http://localhost:3000. Meter readings arrive every 5 s and temperature/humidity every 10 s. The simulator runs at 60× real time by default, so the budget moves quickly. Change this with `TIME_SCALE=1 bash run.sh`.
+Open http://localhost:3000. Meter readings arrive every 5 s and temperature/humidity every 10 s. The simulator runs at 60× real time by default, so the budget moves quickly; change this with `TIME_SCALE=1 bash run.sh`. It also makes an occasional OCR mistake, which the backend rejects.
 
 To see the environment flags, start the simulator with a scenario, e.g. `ENV_SCENARIO=hot bash run.sh`:
 
@@ -78,18 +115,13 @@ To see the environment flags, start the simulator with a scenario, e.g. `ENV_SCE
 
 The scenario levels follow the thresholds set on the dashboard. With messages every 10 s, `hot` and `humid` take about 6–8 minutes.
 
-To test the environment while the real Pi reads the meter, send only temperature/humidity from the laptop and stop the Pi's own sensor messages:
-
-```bash
-# Pi:      python3 meter_agent.py --host localhost --no-env
-# laptop:  simulator/.venv/bin/python simulator/simulate_pi.py --no-meter --env-scenario hot --host <Pi address>
-```
+> **Restarting the simulator on an old database:** the simulator starts its register again from 1234.6, so every reading is rejected as *register rollback*. Clear the old readings first (Section 9).
 
 Logs are in `logs/`. Stop everything with `bash run.sh stop`.
 
-## Running with the Raspberry Pi
+## 5. Running with the Raspberry Pi
 
-### 1. Wire and enable the AM2302 / DHT22 (optional)
+### 5.1 Wire and enable the AM2302 / DHT22
 
 | Wire | Pi pin |
 |---|---|
@@ -103,29 +135,39 @@ Add this line to `/boot/firmware/config.txt` and reboot. The built-in `dht11` dr
 dtoverlay=dht11,gpiopin=4
 ```
 
-Check it with `python3 edge/env_test.py`. Breathe on the sensor: the humidity should rise. If no sensor is found, the meter readings still work.
+Check it with `python3 edge/env_test.py`. Breathe on the sensor: the humidity should rise. If no sensor is found, the meter readings still work. Keep the sensor on a short cable away from the Pi, so the board's heat does not raise the reading.
 
-### 2. Point the camera at the meter
+### 5.2 MQTT broker on the Pi
 
-Open `mock_meter.html` in the tablet's browser, or use a real meter. Mount the camera 20–30 cm away and keep it fixed. Then, on the Pi:
+Mosquitto runs on the Pi; the laptop connects to it. It must accept connections from the laptop. Create `/etc/mosquitto/conf.d/lan.conf`:
+
+```
+listener 1883 0.0.0.0
+allow_anonymous true
+```
+
+(local network only), then `sudo systemctl restart mosquitto`. Find the Pi's address with `hostname -I`; below it is called `<pi-ip>`.
+
+### 5.3 Point the camera at the meter
+
+Open `mock_meter.html` in the tablet's browser (or use a real meter). Mount the camera 20–30 cm away, tilted 10–15° so it does not see its own reflection, and keep it fixed. Then, on the Pi:
 
 ```bash
 cd edge
-python3 calibrate.py              # takes a photo and finds the digits; check calibration_check.png
-python3 ocr_test.py photos/*.jpg  # optional: test the OCR on saved photos
+python3 calibrate.py              # takes a photo and finds the digits; open calibration_check.png to check
+python3 capture.py --count 5      # optional: a few test photos in photos/
+python3 ocr_test.py photos/*.jpg  # optional: what the OCR reads in each; debug pictures in debug/
 ```
 
 If automatic calibration fails, run `python3 calibrate.py --manual <photo>` from the Pi desktop and click the 4 corners of the digit area.
 
 Calibration is only a starting point: `meter_agent.py` re-finds the digits in every photo (`tracker.py`), so it follows small shifts, tilt and distance changes, and searches the whole photo after a big move. If there is no `calibration.json`, the agent finds the digits by itself in the first photo.
 
-### 3. Start the edge agent
+### 5.4 Start the edge agent
 
 ```bash
-python3 meter_agent.py --host <broker address>
+python3 meter_agent.py --host localhost     # broker on this Pi
 ```
-
-Useful options:
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -134,9 +176,12 @@ Useful options:
 | `--min-votes` | 3 | Photos that must agree |
 | `--min-conf` | 0.8 | Confidence needed per photo |
 | `--exposure` | auto | Fixed exposure in µs; try `20000` if an LED display shows stripes |
+| `--display-type` | `7SEG_LCD` | Or `7SEG_LED` |
 | `--env-interval` | 10 | Seconds between temperature/humidity reads |
 | `--no-env` | off | Don't use the sensor |
 | `--meter` | `MTR-01` | Meter ID used in the MQTT topics |
+
+Its log shows one line per round: `[edge] #12 01235.1 kWh  votes 4/5  conf 0.927` when a reading is published, or `[edge] skipped (...)` when the photos did not agree; and `[env] 24.6 C  61.2 %RH ...` or `[env] no reading this time` for the sensor. The photo crop of the last published reading is saved as `latest_snapshot.jpg`.
 
 Edge dependencies: `picamera2`, OpenCV (`cv2`), NumPy, and `paho-mqtt`.
 
@@ -147,40 +192,242 @@ bash install_service.sh                  # broker on this Pi; add any meter_agen
 journalctl -u meter-agent -f             # watch its output
 ```
 
-### 4. Start the backend for real hardware
+### 5.5 Start the backend for real hardware
 
-Start the backend **without** the simulator. Two publishers on the same meter give duplicate, jumping readings.
+On the laptop, start the backend **without** the simulator. Two publishers on the same meter give duplicate, jumping readings.
 
 ```bash
 bash run.sh stop                                              # make sure the simulator is not running
-MQTT_URL=mqtt://<broker address>:1883 bash run.sh backend     # real-time speed (x1)
+TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend
 ```
 
-If the mock digital meter runs faster than real time, give the backend the same speed so the power figure is right, e.g. `TIME_SCALE=60` for ×60.
+`TIME_SCALE` must equal the speed set on the mock digital meter (×60 here), otherwise the power figure is off by that factor. Use `TIME_SCALE=1` for a real meter.
 
-If Mosquitto runs on the Pi, use the Pi's IP address here and `--host localhost` on the Pi. Mosquitto on the Pi must accept connections from the laptop: `/etc/mosquitto/conf.d/lan.conf` with `listener 1883 0.0.0.0` and `allow_anonymous true` (local network only).
+## 6. The three tests on the real hardware
 
-### Day to day
+These three tests check what the simulator cannot: that the real camera reads correctly, how soon a reading reaches the screen, and that the alarms work from real readings. Together they take about **2.5 hours**. Run them in this order: A, B, C. The results go into Table XX of the term report (and the "After" column of Table XVII).
 
-- The Pi's IP address can change when it rejoins Wi-Fi. Check it on the Pi with `hostname -I` and use it in `MQTT_URL` and `ssh`.
-- Only one program can use the camera. Stop the agent (or `sudo systemctl stop meter-agent`) before `capture.py`, `calibrate.py` or `ocr_test.py`.
-- The backend rejects a reading that is lower than the last valid one (*register rollback*) or more than `MAX_DELTA_KWH` higher (*implausible jump*). With the mock meter this happens if the page is reloaded or kept running while the backend is off. Pause the mock meter (Space) when you stop the backend, or clear the old readings (energy totals restart from 0; temperature/humidity data is kept):
+### 6.0 Before any test (15 min)
 
-  ```bash
-  PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
-  ```
+1. **Clocks.** On the Pi and the laptop, `timedatectl` must show `System clock synchronized: yes` (the tests compare Pi timestamps with laptop times).
+2. **Tablet.** Turn off auto-lock and set brightness to full: the mock digital meter only counts while its page is visible. Open `mock_meter.html`, choose **LCD** style, **Speed ×60**, **Load 1,200 W**. Do not press *Power spike* or *Glitch* during the tests. At ×60 and 1,200 W the register rises 0.1 kWh every 5 s.
+3. **Camera.** Fixed mount, no direct light on the tablet. Run `python3 calibrate.py` and check `calibration_check.png`.
+4. **Sensor.** `python3 edge/env_test.py` gives sensible values; stop it with Ctrl+C.
+5. **Agent.** Stop the service if it is running (`sudo systemctl stop meter-agent`); for the tests you start the agent by hand so its log is saved.
+6. **Backend.** On the laptop: `bash run.sh stop`, then `TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend`. Open the dashboard and check that both pills are green (`edge: online` appears once the agent runs).
+7. **Budget.** Set the budget limit high (e.g. 1000 kWh) so no alarm fires during Tests A and B.
+8. **Clean start.** Clear old meter readings so no rollback rejection carries over:
 
-## MQTT topics
+   ```bash
+   PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
+   ```
+
+### 6.1 Test A: 1-hour accuracy run (1.5 h)
+
+**What it shows:** the camera path sends no wrong value over a full hour, with the DHT22 running beside it.
+
+**Pass if:** no wrong value is accepted; the final register on the dashboard equals the tablet; at least 90% of rounds are published (target).
+
+**Steps**
+
+1. On the Pi, note the start time and start the agent, keeping its log:
+
+   ```bash
+   cd edge
+   date '+%F %T%z'                                              # start time
+   python3 meter_agent.py --host localhost 2>&1 | tee ~/testA_edge.log
+   ```
+
+   Set a 60-minute timer and leave everything alone. Don't touch the tablet or the camera.
+
+2. After 60 minutes, press **Space** on the tablet to pause the mock meter and write down its value. Wait for the next reading (5 s) and write down the value on the dashboard. They must be equal. Then stop the agent with Ctrl+C and note the end time with `date '+%F %T%z'`.
+
+3. Count rounds and sensor reads from the Pi log:
+
+   ```bash
+   grep -c '^\[edge\] #'                ~/testA_edge.log   # rounds published
+   grep -c '^\[edge\] skipped'          ~/testA_edge.log   # rounds skipped
+   grep -c '^\[env\] .*%RH'             ~/testA_edge.log   # sensor reads that worked
+   grep -c '^\[env\] no reading'        ~/testA_edge.log   # sensor reads that failed
+   ```
+
+   Published % = published / (published + skipped). About 720 rounds and 360 sensor reads are expected in one hour.
+
+4. Summarise the stored readings on the laptop, using the start and end times from step 1:
+
+   ```bash
+   PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db \
+     -v start='2026-12-08 14:00+08' -v end='2026-12-08 15:00+08' \
+     -f docs/tests/test_a.sql | tee testA_db.txt
+   ```
+
+   It prints:
+
+   | Block | What to read from it |
+   |---|---|
+   | A1 | Valid readings and rejections by reason |
+   | A2 | ΔkWh between valid readings: mostly 0.1; 0.2 or 0.3 after skipped rounds |
+   | A3 | **Wrong-value check.** At a fixed load the register is a straight line in time. Any valid reading more than 0.15 kWh off the fitted line is *suspect*. `fitted_load_w` should be close to 1,200 W |
+   | A4 | The suspect readings, if any. Check each one (e.g. against a video of the tablet); a confirmed one is a wrong value |
+   | A5 | Meter readings linked to a temperature/humidity reading |
+   | A6 | Temperature/humidity messages stored, valid and rejected, with the mean values |
+
+   The line check catches any wrong digit except a last-digit error of exactly ±0.1 kWh; the final-register check in step 2 and the 5-photo vote cover that case.
+
+5. Optional, for the report's Fig. 5: copy one photo and its debug picture (`python3 capture.py`, then `python3 ocr_test.py photos/<photo>.jpg`).
+
+**Record**
+
+| Measure | Result |
+|---|---|
+| Rounds published / skipped (published %) | |
+| Valid readings / rejected (by reason) | |
+| Suspect readings (A3) / confirmed wrong values | |
+| Final register: tablet vs dashboard | |
+| Sensor reads OK / failed (OK %) | |
+| Meter readings linked to the air (A5) | |
+
+### 6.2 Test B: end-to-end delay (30 min)
+
+**What it shows:** how soon a change on the display reaches the dashboard.
+
+**Pass if:** every trial is under 10 s (one 5-s round, plus the photos, processing and network).
+
+**Steps**
+
+1. Start the agent again on the Pi: `python3 meter_agent.py --host localhost`. Resume the mock meter (Space) at ×60, 1,200 W.
+2. Put the tablet and the laptop side by side so both displays are in one camera frame. Set the dashboard's chart span to 15 min; the large register at the top is what you time.
+3. Film both screens with a phone for about 2 minutes (30 fps or more; landscape).
+4. On a laptop, step through the video frame by frame (for example VLC: press **E** to step one frame). For each of 10 changes of the tablet's last digit, write down:
+   - *t1*: the first frame where the tablet shows the new value, e.g. `01245.3`;
+   - *t2*: the first frame where the dashboard register shows that same value.
+
+   The delay is *t2 − t1*. If the dashboard skips a value (a skipped round), use the next one.
+5. Keep one clear frame where both screens show the same value: this is **Fig. 12** of the report.
+
+**Record**
+
+| Trial | Value | t1 (s) | t2 (s) | Delay (s) |
+|---|---|---|---|---|
+| 1 | | | | |
+| … | | | | |
+| 10 | | | | |
+| **Mean / maximum** | | | | |
+
+### 6.3 Test C: alarms on real readings (30 min)
+
+**What it shows:** the budget alarm and an environment alarm work from the camera and the DHT22, not only from the simulator.
+
+**Pass if:** the budget banner and the `/alarm` message appear on the same reading that crosses the limit (within one 5-s round); the humidity flag appears no later than the second sensor message at or above its limit (20 s); the event closes after the humidity falls back.
+
+#### C1. Budget alarm
+
+1. Keep the agent running. On the laptop, clear the readings so today's usage starts at 0, and set a small budget:
+
+   ```bash
+   PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
+   curl -s -X PUT localhost:3000/api/budget/MTR-01 \
+        -H 'content-type: application/json' -d '{"limit_kwh":2,"warn_pct":80}'
+   ```
+
+   At 1.2 kWh per minute, the warning (1.6 kWh) comes after about 80 s and the alarm (2.0 kWh) after about 100 s.
+
+2. In a second terminal, log the alarm messages with the laptop's time:
+
+   ```bash
+   mosquitto_sub -h <pi-ip> -t 'ntu/iot/lab/MTR-01/alarm' -v \
+     | while read -r l; do echo "$(date +%T) $l"; done | tee testC_budget.log
+   ```
+
+   The first line can be an old message: alarm messages are retained, so the broker sends the last one at once.
+
+3. Watch the dashboard (or record the screen). Note when the yellow **Approaching budget** banner appears, and when it turns into the red **Budget exceeded** banner.
+
+4. Find the readings that crossed 1.6 and 2.0 kWh:
+
+   ```bash
+   PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "
+     SELECT to_char(ts AT TIME ZONE 'Asia/Taipei','HH24:MI:SS') AS time, kwh,
+            sum(delta_kwh) OVER (ORDER BY ts) AS used_kwh
+     FROM readings WHERE is_valid ORDER BY ts;"
+   ```
+
+   Compare the time of the first reading with `used_kwh` ≥ 1.6 (and ≥ 2.0) with the time of the `"state":"warning"` (and `"state":"exceeded"`) line in `testC_budget.log`. The message's own `at` field is the time the backend sent it.
+
+5. Set the budget back: `curl -s -X PUT localhost:3000/api/budget/MTR-01 -H 'content-type: application/json' -d '{"limit_kwh":30,"warn_pct":80}'`.
+
+#### C2. Environment alarm
+
+1. Note the room humidity on the dashboard's environment card. If it is already near 70 %RH, open **Thresholds** on the card and raise the humidity warning and alarm to about 10 and 20 %RH above the room value; put them back afterwards.
+2. Log the sensor and flag messages with the laptop's time:
+
+   ```bash
+   mosquitto_sub -h <pi-ip> -t 'ntu/iot/lab/MTR-01/env' -t 'ntu/iot/lab/MTR-01/env_alarm' -v \
+     | while read -r l; do echo "$(date +%T) $l"; done | tee testC_env.log
+   ```
+
+   As above, the first `/env_alarm` line can be an old, retained message.
+
+3. Breathe slowly and steadily on the DHT22 for about 40 s (not one puff: a single spike is filtered out on purpose). Optionally, hold it in a closed hand for a few minutes to try the *Rapid temperature rise* flag (3 °C in 10 min).
+4. Stop and let it dry. Watch for the **High humidity** flag on the card and the banner, and for the event to close in **Environment events**.
+5. From `testC_env.log`: the time of the first `/env` message at or above the limit, and the time of the first `/env_alarm` message that contains `high_rh`. Check the event's start and end:
+
+   ```bash
+   curl -s localhost:3000/api/env-events/MTR-01 | python3 -m json.tool | head -40
+   ```
+
+**Record**
+
+| Measure | Result |
+|---|---|
+| Reading that crossed 80% → yellow banner and `/alarm` message (s) | |
+| Reading that crossed 100% → red banner and `/alarm` message (s) | |
+| First `/env` at or above the humidity limit → `high_rh` flag (s) | |
+| Event closed after the humidity fell back (time) | |
+
+### 6.4 After the tests
+
+1. Put the budget limit and any changed thresholds back.
+2. Re-enable start on boot if you want it: `sudo systemctl start meter-agent`.
+3. Copy the three *Record* tables into the term report: Table XX (results), Table XVII ("Delay from display to screen", "Wrong values entering the record", "Time to notice an 80% budget crossing"), the abstract's results sentence, and the confirmation in the conclusion. Add the Test B frame as Fig. 12.
+
+## 7. Tests already passed with the simulator
+
+From 9 Nov to 5 Dec 2026 the software path was verified with the simulator (Table XVIII of the report). Every row can be repeated with the commands in Section 4.
+
+| # | Test | Result |
+|---|---|---|
+| V1 | Services and endpoints | Mosquitto and PostgreSQL running; `/api/health` returns `{"ok":true,"mqtt":true}`; dashboard served |
+| V2 | Simulator → MQTT → database | A row every 5 s, e.g. `01235.1`, Δ 0.100 kWh, confidence 0.927 |
+| V3 | Windowed power | Steady 1,319.8–1,439.8 W (before the fix it flipped between 0 and 1,200 W) |
+| V4 | Reject misreads | Injected `81236.7` (confidence 0.95) rejected as an implausible jump; simulated misreads with confidence 0.58–0.69 rejected as low OCR confidence |
+| V5 | Budget states | 80% → `warning` with a retained alarm message; over 100% → `exceeded`, red banner |
+| V6 | Pi to laptop over Wi-Fi | Readings published on the Pi stored by the laptop |
+| V7 | Backend restart | 5 readings sent while the backend was down arrived on restart, each with the right ΔkWh |
+| V8 | Repeated message | Stored once |
+| V9 | Readings linked to the air | 74 of 75 readings linked (the first came before the first sensor message) |
+| V10 | No internet | Dashboard loads and draws every chart offline |
+| V11 | Unit tests | All 6 tests of the environment rules pass (`cd backend && node --test`) |
+| V12 | `hot` scenario | Rapid rise, warning at 35 °C, alarm at 40 °C, step-down at 38.5 °C; all 4 events closed |
+| V13 | `humid` scenario | Warning at 70 %RH, alarm at 80 %RH, condensation warning at a 2.9 °C margin; events closed at 60 %RH |
+| V14 | `fault` scenario | 6 bad messages rejected with the right reason; duplicate ignored; "Sensor offline" once after 63 s |
+| V15 | `off` scenario | "Sensor offline" and "No data" after 60 s |
+
+The OCR was also run on synthetic photos of the mock meter (tilt, blur, noise, uneven light, glare). It read every clean and distorted photo correctly, and when it could not read a digit it reported low confidence instead of a value.
+
+## 8. Reference
+
+### MQTT topics
 
 | Topic | From → to | Content |
 |---|---|---|
-| `ntu/iot/lab/<meter>/reading` | Pi → backend | `{meter_id, ts, raw_text, kwh, confidence, display_type, fw, seq}` every 5 s, QoS 1 |
+| `ntu/iot/lab/<meter>/reading` | Pi → backend | `{meter_id, ts, raw_text, kwh, confidence, display_type, fw, seq, votes, roi}` every 5 s, QoS 1. The simulator sends the same without `votes` and `roi` |
 | `ntu/iot/lab/<meter>/env` | Pi → backend | `{meter_id, ts, temp_c, rh, dew_point_c, sensor, seq}` every 10 s, QoS 1 |
 | `ntu/iot/lab/<meter>/status` | Pi → all | `online` / `offline` (retained, Last Will) |
 | `ntu/iot/lab/<meter>/alarm` | backend → all | Budget state change (retained) |
 | `ntu/iot/lab/<meter>/env_alarm` | backend → all | Active environment flags (retained) |
 
-## What the backend checks
+### What the backend checks
 
 **Meter readings.** A reading is rejected, stored with a reason, and kept out of the energy totals if:
 
@@ -189,11 +436,13 @@ If Mosquitto runs on the Pi, use the Pi's IP address here and `--host localhost`
 3. the value is lower than the last valid reading (the register cannot go backwards);
 4. the value jumped by more than `MAX_DELTA_KWH` in one reading.
 
+**Energy and power.** ΔkWh is the difference from the last valid reading. Power is averaged over the last `POWER_WINDOW` valid readings, and stays empty until there are that many, so a start never shows a false 0 W.
+
 **Delivery.** The backend keeps a persistent MQTT session, so the broker holds readings sent while the laptop is asleep or restarting and delivers them when it reconnects. Messages are handled one at a time, in order. A message that arrives twice (same meter, timestamp and `seq`) is stored once.
 
 **Linked environment.** Each meter reading, valid or rejected, is linked to the temperature/humidity reading closest in time (`readings.env_id`). The view `readings_with_env` joins the two for analysis, and the dashboard's readings table shows the linked air temperature and humidity.
 
-**Budget.** The backend adds up ΔkWh since the start of the day or month. It warns at a set percentage (default 80%) and alarms at 100%. The limit and the warning percentage can be changed from the dashboard.
+**Budget.** The backend adds up ΔkWh since the start of the day or month (`BUDGET_TZ`). It warns at a set percentage (default 80%) and alarms at 100%. The limit and the warning percentage can be changed from the dashboard.
 
 **Temperature and humidity.** The Pi retries failed sensor reads, drops impossible values and single-read spikes (more than 5 °C or 20 %RH from the recent median) and sends the median of the last 3 reads. The backend then rejects, and stores with a reason (`is_valid = false`):
 
@@ -215,9 +464,23 @@ Rejected messages do not change flags or charts. Dew point uses the Magnus formu
 | Sensor value stuck | Identical values for `ENV_STUCK_MIN` minutes |
 | Sensor offline | No valid environment data for `ENV_OFFLINE_SEC` seconds; the dashboard's environment card then shows **No data · last seen** |
 
-## Backend settings
+The full rules are in `docs/env_feature.md`.
 
-Set these as environment variables before `node server.js`.
+### Database
+
+| Table | Holds |
+|---|---|
+| `meters` | One row per meter; unknown meters are registered automatically |
+| `readings` | Meter readings, valid and rejected (with `reject_reason`), `seq`, `env_id` |
+| `budgets` | One budget per meter: period, limit, warning % |
+| `env_readings` | Temperature/humidity, valid and rejected |
+| `env_events` | One row per flag episode, raised to cleared |
+| `env_limits` | Flag limits, editable from the dashboard |
+| `readings_with_env` (view) | Each meter reading with the air at that moment |
+
+### Backend settings
+
+Set these as environment variables before `node server.js` (or before `bash run.sh`).
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -226,7 +489,7 @@ Set these as environment variables before `node server.js`.
 | `DATABASE_URL` | `postgres://meter:meter_pass@localhost:5432/meters_db` | PostgreSQL |
 | `MIN_CONFIDENCE` | 0.8 | Reject OCR reads below this |
 | `MAX_DELTA_KWH` | 1.0 | Reject larger jumps per reading |
-| `SIM_TIME_SCALE` | 1 | Must match the simulator's `--time-scale` (`run.sh` sets 60) |
+| `SIM_TIME_SCALE` | 1 | Speed of the meter (set by `run.sh` from `TIME_SCALE`); must match the mock meter or simulator |
 | `POWER_WINDOW` | 6 | Readings averaged for the power estimate |
 | `BUDGET_TZ` | `Asia/Taipei` | Time zone for the start of the budget day or month |
 | `ENV_OFFLINE_SEC` | 60 | No valid environment data for this long → sensor offline, card shows No data |
@@ -237,33 +500,31 @@ Set these as environment variables before `node server.js`.
 | `ENV_STUCK_MIN` | 30 | Identical environment values for this long → sensor stuck |
 | `ENV_JOIN_SEC` | 30 | Link each meter reading to the temperature/humidity reading closest in time, at most this far apart |
 
-## REST API
+### REST API
 
 | Method | Path | Returns / does |
 |---|---|---|
 | GET | `/api/meters` | All meters |
 | GET | `/api/readings/:meter` | Latest meter readings (`?limit=N`), or the last M minutes (`?minutes=M`) |
 | GET | `/api/budget/:meter` | Budget status |
-| PUT | `/api/budget/:meter` | Change the budget limit, warning % or period |
+| PUT | `/api/budget/:meter` | Change the budget: `{"limit_kwh": 30, "warn_pct": 80, "period": "daily"}` |
 | GET | `/api/env/:meter` | Valid environment readings (`?limit=N` or `?minutes=M`), active flags, limits, `stale`, `last_seen` and the last 10 rejected messages |
 | GET | `/api/env-events/:meter` | Environment event log |
 | PUT | `/api/env-limits/:meter` | Change the environment limits (flags are re-checked at once) |
 | GET | `/api/analysis/env-rejections/:meter?hours=24` | OCR rejection rate per 2 °C temperature band and per dew-point-margin band, each with a 95% (Wilson) interval |
 | GET | `/api/health` | Database and MQTT status |
 
-The dashboard also receives live updates over Socket.IO: `reading`, `budget`, `alarm`, `edge_status`, `env`, `env_flags`, `env_limits`, `env_stale` and `env_rejected`.
+The dashboard also receives live updates over Socket.IO: `reading`, `budget`, `alarm`, `edge_status`, `env`, `env_flags`, `env_limits`, `env_stale` and `env_rejected`. All charts share one time span (15 min, 1 h or 24 h) and one time axis, so events line up across charts.
 
-All charts share one time span (15 min, 1 h or 24 h) and one time axis, so events line up across charts.
-
-## Tests
+### Unit tests
 
 ```bash
 cd backend && node --test
 ```
 
-Covers the dew point, humidity 0, every sensor validation rule, spike vs real rise, the event state machine with hysteresis, and the Wilson interval. The full environment rules are in `docs/env_feature.md`.
+Covers the dew point, humidity 0, every sensor validation rule, spike vs real rise, the event state machine with hysteresis, and the Wilson interval.
 
-## Dashboard styles
+### Dashboard styles
 
 The dashboard's CSS (`backend/public/vendor/tailwind.css`) is built from the Tailwind classes used in `index.html`. If you add new classes, rebuild it:
 
@@ -271,12 +532,42 @@ The dashboard's CSS (`backend/public/vendor/tailwind.css`) is built from the Tai
 npx tailwindcss@3.4.16 -o backend/public/vendor/tailwind.css --content backend/public/index.html --minify
 ```
 
-## Known limits
+## 9. Day to day and troubleshooting
 
+- **The Pi's address changed.** It can change when it rejoins Wi-Fi. Check it with `hostname -I` and use the new one in `MQTT_URL` and `ssh`.
+- **The camera is busy.** Only one program can use it. Stop the agent (or `sudo systemctl stop meter-agent`) before `capture.py`, `calibrate.py` or `ocr_test.py`.
+- **Every reading is rejected as *register rollback* or *implausible jump*.** The register on the meter went backwards or jumped compared with the last stored value. With the mock meter this happens if the page is reset, or kept running while the backend is off; with the simulator, after a restart. Pause the mock meter (Space) when you stop the backend, or clear the old readings (energy totals restart from 0; temperature/humidity data is kept):
+
+  ```bash
+  PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
+  ```
+
+- **Readings jump about or appear twice.** The simulator and the Pi are both publishing to `MTR-01`. Run `bash run.sh stop` and start only the backend.
+- **The power figure is 60× too high or too low.** `TIME_SCALE` on the backend does not match the mock meter's speed.
+- **Many skipped rounds.** Check `latest_snapshot.jpg` and the debug pictures from `ocr_test.py`: glare, a dim tablet, or a moved camera. Re-run `calibrate.py`; for an LED display try `--exposure 20000`.
+- **No temperature/humidity.** Run `python3 edge/env_test.py`; it says what to check (overlay line, reboot, wiring).
+
+## 10. Known limits and future work
+
+**Known limits**
+
+- A misread that passes all four backend rules (high confidence, small upward step) becomes the new baseline, and correct readings after it are rejected as rollback until the real value catches up.
+- So far the OCR has been tested only on synthetic photos; Tests A–C are the first measurements with the real camera.
+- All tests use the mock digital meter on a tablet. A real LCD behind glass adds glare, and a multiplexed LED display can flicker.
 - The database password is in `setup.sh` and the default `DATABASE_URL`. Change it before sharing a deployment.
-- Tests so far use the mock digital meter on a tablet. A real LCD behind glass adds glare, and a multiplexed LED display can flicker.
 
-## Team
+**Future work**
+
+- 24-hour unattended run (CPU temperature, memory, skipped rounds over time) and fault drills: Wi-Fi off, Pi reboot with start on boot, sensor unplugged.
+- Test whether temperature and humidity explain OCR rejections: runs with the air-conditioning on and off, `/api/analysis/env-rejections`, and tuning the 3 °C condensation margin with site data.
+- Fit hourly energy against temperature on a real load that includes cooling.
+- Real meters: LCD behind glass and multiplexed LED, with a light hood and a fixed exposure.
+- Publish the photo crop of every reading and show it on the dashboard.
+- Hold a reading that disagrees with the trend until later readings confirm it; handle register rollover at 99999.9.
+- Electricity cost and an end-of-period forecast on the budget card.
+- More meters (meter selector on the dashboard) and an industrial gateway in place of the Pi.
+
+## 11. Team
 
 Zi Xian Liew and Han Wen Yong
 
