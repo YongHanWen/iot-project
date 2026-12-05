@@ -318,7 +318,7 @@ sudo systemctl restart mosquitto
 `allow_anonymous` is for a private network such as your hotspot only. Check from the **laptop terminal**, using the address only (no `user@` in front; that is only for `ssh` and `scp`):
 
 ```bash
-mosquitto_pub -h <pi-ip> -t test -m hello && echo "broker reachable"     # e.g. -h 10.252.178.114
+mosquitto_pub -h <pi-ip> -t test -m hello && echo "broker reachable"     # e.g. -h 172.20.10.4
 ```
 
 `Lookup error` means the address is mistyped (for example with `user@` in front); `Connection refused` means A2 was not applied on the Pi; a long wait then `timed out` means the laptop and Pi are not on the same network.
@@ -414,7 +414,7 @@ The page is `mock_meter.html` in the repo. The easiest way to open it on the tab
    | `calibration_debug.png` | Only on failure | Blue = what it took for the display, red = where it placed the digits |
 
    Check what is there with `ls calibration_*` (Pi terminal).
-4. Look at the pictures on the laptop. Use a terminal **on the laptop**, not the tab logged in to the Pi (that one's prompt shows the Pi's name, e.g. `yong@Yong`). Either of these:
+4. Look at the pictures on the laptop. Use a terminal **on the laptop**, not the tab logged in to the Pi (that one's prompt shows the Pi's user and host name, e.g. `pi@raspberrypi`). Either of these:
 
    - **Windows PowerShell** (e.g. Windows Terminal's default **+** tab, prompt `PS C:\Users\...>`):
 
@@ -540,7 +540,7 @@ These three tests check what the simulator cannot: that the real camera reads co
 1. **Pi tab: stop the agent if it is already running.** If the Pi tab is scrolling `[edge] #... kWh` and `[env] ...` lines, the agent from B2 is running. It has to be restarted so that this hour's log is saved to a file. Press **Ctrl+C** in that tab and wait for the prompt to come back:
 
    ```
-   (.venv) yong@Yong:~/iot-project/edge $
+   (.venv) <user>@<pi-name>:~/iot-project/edge $
    ```
 
    (The tab is busy while the agent runs; you cannot type other commands in it. If you need the Pi for something else during the hour, open a new tab and `ssh` in again.)
