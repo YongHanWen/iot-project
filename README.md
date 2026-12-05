@@ -399,15 +399,20 @@ The page is `mock_meter.html` in the repo. The easiest way to open it on the tab
    python3 calibrate.py              # takes a photo and finds the digits
    ```
 
-3. Look at `calibration_check.png`: the red outline must sit around the digits, and the strip at the bottom must show the number on the tablet. To view it on the laptop, in the **laptop terminal**:
+3. Read what `calibrate.py` printed:
+   - **Success:** `saved calibration.json  (reads 01234.5, confidence ...)`. The number must match the tablet. It also saved a check picture, `calibration_check.png`.
+   - **Failure:** `Automatic calibration failed: ...`. It saved `calibration_debug.png` instead (blue = what it took for the display, red = where it placed the digits). Fix the cause it names (whole row of digits in view, sharp, no glare, LCD style) and run it again, or use the manual mode below.
+4. Look at the picture on the laptop. In the **laptop terminal** (the prompt starts with your laptop's name, e.g. `user@LAPTOP-...`, not the Pi's; open a new tab if your current one is logged in to the Pi):
 
    ```bash
-   scp <user>@<pi-ip>:~/iot-project/edge/calibration_check.png /mnt/c/Users/Public/
+   cd ~/iot-project
+   scp '<user>@<pi-ip>:~/iot-project/edge/calibration_*.png' .
+   explorer.exe .
    ```
 
-   and open it in Windows from `C:\Users\Public`.
+   `scp` copies the picture from the Pi into your project folder (it asks for the Pi's password), and `explorer.exe .` opens that folder in Windows File Explorer, where you double-click the `.png` file. In `calibration_check.png`, the red outline must hug the 6 digits, and the strip at the bottom must show the number on the tablet. If `scp` says `No such file`, `calibrate.py` did not finish: check step 3 on the Pi.
 
-If automatic calibration fails, run `python3 calibrate.py --manual <photo>` from the Pi's desktop and click the 4 corners of the digit area. Optional checks: `python3 capture.py --count 5` takes test photos into `photos/`, and `python3 ocr_test.py photos/*.jpg` shows what the OCR reads in each (debug pictures in `debug/`).
+**Manual mode**, if automatic calibration keeps failing: on the Pi's own desktop (or Raspberry Pi Connect screen sharing), in a terminal, run `python3 calibrate.py --manual calibration_photo.jpg` and click the 4 corners of the digit area (top-left of the first digit, top-right of the last, bottom-right of the last, bottom-left of the first), then press **s** to save. Optional checks: `python3 capture.py --count 5` takes test photos into `photos/`, and `python3 ocr_test.py photos/*.jpg` shows what the OCR reads in each (debug pictures in `debug/`).
 
 Calibration is only a starting point: the agent re-finds the digits in every photo (`tracker.py`), so it follows small shifts. Redo A6 only if the camera or tablet is moved a lot.
 
