@@ -165,6 +165,7 @@ class Tracker:
         self.search_time_limit = search_time_limit
         self.search_every_s = search_every_s
         self._last_search = -1e9
+        self._failed_searches = 0     # time-limited searches in a row that found nothing
         self.changed = False          # True when the boxes were moved since the last save
         self.stats = {"check": 0, "track": 0, "search": 0, "fail": 0}
 
@@ -187,9 +188,18 @@ class Tracker:
         # 3. SEARCH: whole photo
         if self.full_search and time.time() - self._last_search >= self.search_every_s:
             self._last_search = time.time()
+            # A quick (time-limited) search is enough after a small bump. If it already failed once,
+            # the display has probably moved a lot (or calibration.json is from an old position), and a
+            # slow Pi needs longer than the quick limit: search properly, without the short limit.
+            quick = self.calib is not None and self._failed_searches == 0
             cal, r3 = autocal.auto_calibrate(img, self.digits, self.decimals,
-                                             time_limit=15.0 if self.calib is None else self.search_time_limit)
+                                             time_limit=self.search_time_limit if quick else 30.0)
+            if cal is None and quick:          # quick search ran out of time: do the full one right away
+                cal, r3 = autocal.auto_calibrate(img, self.digits, self.decimals, time_limit=30.0)
+            if cal is None:
+                self._failed_searches += 1
             if cal is not None:
+                self._failed_searches = 0
                 self.calib, self.changed = cal, True
                 return self._done(r3, "search", t0)
         if r is None:      # never calibrated and nothing found: return an empty reading
