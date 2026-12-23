@@ -409,6 +409,7 @@ Calibration is only a starting point: the agent re-finds the digits in every pho
 2. Plug in the Pi's power supply and wait about a minute.
 3. Find `<pi-ip>` (A0.3; it may have changed) and log in from the laptop: `ssh <user>@<pi-ip>`. This tab is the Pi terminal.
 4. Open a second laptop tab for the laptop terminal and `cd ~/iot-project`.
+5. The laptop and the Pi each have their own copy of the code. Before a demo, check that both are on the latest version: run `git pull` and then `git log -1 --oneline` in `~/iot-project` in both terminals; both must show the same commit. Use the up-to-date copy on the laptop: if you keep more than one clone there, `cd` into the one that `git pull` updated.
 
 **B1. Tablet.** Pi terminal: start the page server if the Pi was restarted (A5 step 1). Open `http://<pi-ip>:8000/mock_meter.html` on the tablet; check the speed and load (e.g. ×60, 1,200 W); keep the screen on.
 
@@ -427,10 +428,22 @@ Leave it running. It first prints `[edge] camera ready, publishing to ...`. Then
 ```bash
 cd ~/iot-project
 bash run.sh stop                                                  # make sure the simulator is not running
-TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend
+MAX_DELTA_KWH=10 TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend
 ```
 
 Replace `<pi-ip>` with the real address, e.g. `MQTT_URL=mqtt://172.20.10.4:1883`. `TIME_SCALE` must equal the speed set on the tablet (×60 here), otherwise the power figure is off by that factor; use `TIME_SCALE=1` for a real meter.
+
+It must print `backend started (time scale x60, broker ...)`. If it prints `backend + simulator started`, this copy of `run.sh` is out of date and ignores `backend`: run `bash run.sh stop`, `git pull`, and start again.
+
+`MAX_DELTA_KWH=10` is for the demo with the mock meter at ×60. A reading is rejected when it is more than `MAX_DELTA_KWH` above the last valid one (8, What the backend checks). At ×60 the meter adds about 0.1 kWh every 5 s at 1,200 W, and about 0.25 kWh during a power spike, so with the default of 1.0 kWh a camera pause of about 45 s already rejects every later reading. A limit of 10 rides out a pause of a few minutes, while a misread tens digit (+10 kWh or more) is still rejected. For a real meter at `TIME_SCALE=1`, leave the default.
+
+To check which limit the running backend uses (laptop terminal):
+
+```bash
+tr '\0' '\n' < /proc/$(pgrep -f "node server.js")/environ | grep MAX_DELTA
+```
+
+It prints `MAX_DELTA_KWH=10`, or nothing if the default (1.0) is in use. If `pgrep -af "node server.js"` lists more than one backend, run `bash run.sh stop` and start again: a second backend cannot take port 3000, and the old one keeps running with its old settings.
 
 **B4. Check.** Open http://localhost:3000 in Chrome on the laptop. The `edge: online` pill is green, a new reading arrives every 5 s, and the big register shows the same number as the tablet. If not:
 
@@ -500,7 +513,7 @@ Temperature and humidity data do not need clearing. For a completely clean start
 ```bash
 bash run.sh stop
 PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE env_events, env_readings, readings;"
-TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend
+MAX_DELTA_KWH=10 TIME_SCALE=60 MQTT_URL=mqtt://<pi-ip>:1883 bash run.sh backend
 ```
 
 ### Agent options and start on boot
@@ -627,7 +640,7 @@ Set these as environment variables before `node server.js` (or before `bash run.
 | `MQTT_URL` | `mqtt://localhost:1883` | MQTT broker |
 | `DATABASE_URL` | `postgres://meter:meter_pass@localhost:5432/meters_db` | PostgreSQL |
 | `MIN_CONFIDENCE` | 0.8 | Reject OCR reads below this |
-| `MAX_DELTA_KWH` | 1.0 | Reject larger jumps per reading |
+| `MAX_DELTA_KWH` | 1.0 | Reject a reading more than this above the last valid one; use 10 for the mock meter at ×60 (B3) |
 | `SIM_TIME_SCALE` | 1 | Speed of the meter (set by `run.sh` from `TIME_SCALE`); must match the mock meter or simulator |
 | `POWER_WINDOW` | 6 | Readings averaged for the power estimate |
 | `BUDGET_TZ` | `Asia/Taipei` | Time zone for the start of the budget day or month |
@@ -681,13 +694,15 @@ npx tailwindcss@3.4.16 -o backend/public/vendor/tailwind.css --content backend/p
 - **`ModuleNotFoundError` (e.g. `paho` or `cv2`) on the Pi.** The Python environment is not active: `cd ~/iot-project/edge && source ../.venv/bin/activate` (A1).
 - **The backend log says it cannot connect to MQTT.** Check `MQTT_URL` has the current `<pi-ip>`, the broker accepts the laptop (A2), and the Pi is on.
 - **The camera is busy.** Only one program can use it. Stop the agent (or `sudo systemctl stop meter-agent`) before `capture.py`, `calibrate.py` or `ocr_test.py`.
-- **Every reading is rejected as *register rollback* or *implausible jump*.** The register on the meter went backwards or jumped compared with the last stored value. With the mock meter this happens if the page is reset, or kept running while the backend is off; with the simulator, after a restart. Pause the mock meter (tap the screen, then **Pause**) when you stop the backend, or clear the old readings (energy totals restart from 0; temperature/humidity data is kept):
+- **Every reading is rejected as *register rollback* or *implausible jump*.** The register on the meter went backwards or jumped compared with the last stored value. With the mock meter this happens if the page is reset, or kept running while the backend or the agent is off, or the camera lagged for a while; with the simulator, after a restart. Each reading is compared with the last *valid* one, and rejected readings never replace it, so once the gap is larger than `MAX_DELTA_KWH` every later reading is rejected too and it does not recover by itself. This keeps one misread from spoiling all later readings. Pause the mock meter (tap the screen, then **Pause**) when you stop the backend or the agent, start the backend with `MAX_DELTA_KWH=10` (B3), or clear the old readings (energy totals restart from 0; temperature/humidity data is kept; no restart is needed, and power shows `–` for the first few readings):
 
   ```bash
   PGPASSWORD=meter_pass psql -h localhost -U meter -d meters_db -c "TRUNCATE readings;"
   ```
 
 - **Readings jump about or appear twice.** The simulator and the Pi are both publishing to `MTR-01`. Run `bash run.sh stop` and start only the backend.
+- **`bash run.sh backend` prints `backend + simulator started`.** That copy of the code is out of date: its `run.sh` has no backend-only mode and always starts the simulator. Run `bash run.sh stop`, `git pull`, check `git log -1 --oneline` matches GitHub, and start again (B3).
+- **`MAX_DELTA_KWH` seems to have no effect.** The backend was started without it, or an old backend is still running. Check with the `/proc/.../environ` command in B3, then `bash run.sh stop` and start again with the setting in front.
 - **The power figure is 60× too high or too low.** `TIME_SCALE` on the backend does not match the mock meter's speed.
 - **Many skipped rounds.** Check `latest_snapshot.jpg` and the debug pictures from `ocr_test.py`: glare, a dim tablet, or a moved camera. Re-run `calibrate.py`; for an LED display try `--exposure 20000`.
 - **No temperature/humidity.** Run `cd ~/iot-project && .venv/bin/python edge/env_test.py` on the Pi; it says what to check (the line in `config.txt`, a restart, the wiring). See A3.
